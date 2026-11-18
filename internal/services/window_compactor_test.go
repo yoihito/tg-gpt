@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -78,7 +79,7 @@ const turnText = "0123456789012345678901234567890123456789" // 40 chars -> estim
 func TestMaybeCompactNoopWhenCurrentInputTokensBelowHighWaterMark(t *testing.T) {
 	repo := newCompactorTestTraceRepo(t)
 	summarizer, _ := newFakeSummarizer(t, "should not be used")
-	compactor := NewWindowCompactor(repo, summarizer, 50, 100)
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{LowWaterTokens: 50, HighWaterTokens: 100})
 
 	for i := 0; i < 20; i++ {
 		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
@@ -102,7 +103,7 @@ func TestMaybeCompactNoopWhenWindowContentAlreadyBelowLowWaterMark(t *testing.T)
 	summarizer, _ := newFakeSummarizer(t, "should not be used")
 	// highWater is tiny so the trigger always fires; lowWater is huge so the window's
 	// own (small) content never looks worth evicting.
-	compactor := NewWindowCompactor(repo, summarizer, 10000, 1)
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{LowWaterTokens: 10000, HighWaterTokens: 1})
 
 	appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
 	appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
@@ -121,7 +122,7 @@ func TestMaybeCompactNoopWhenWindowContentAlreadyBelowLowWaterMark(t *testing.T)
 func TestMaybeCompactAlwaysKeepsAtLeastTheMostRecentTurn(t *testing.T) {
 	repo := newCompactorTestTraceRepo(t)
 	summarizer, bodies := newFakeSummarizer(t, "should not be used")
-	compactor := NewWindowCompactor(repo, summarizer, 1, 1)
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{LowWaterTokens: 1, HighWaterTokens: 1})
 
 	appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
 
@@ -147,7 +148,7 @@ func TestMaybeCompactEvictsOldestTurnsUntilUnderLowWaterMark(t *testing.T) {
 	tokensPerTurn := estimateTokens(turnText) * 2 // user + model message
 	const totalTurns = 8
 	const lowWaterTokens = int64(50)
-	compactor := NewWindowCompactor(repo, summarizer, int(lowWaterTokens), 1)
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{LowWaterTokens: int(lowWaterTokens), HighWaterTokens: 1})
 
 	for i := 0; i < totalTurns; i++ {
 		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
@@ -208,7 +209,7 @@ func TestMaybeCompactEvictsOldestTurnsUntilUnderLowWaterMark(t *testing.T) {
 func TestMaybeCompactCarriesPreviousSummaryForwardOnNextEviction(t *testing.T) {
 	repo := newCompactorTestTraceRepo(t)
 	summarizer, bodies := newFakeSummarizer(t, "first summary")
-	compactor := NewWindowCompactor(repo, summarizer, 50, 1)
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{LowWaterTokens: 50, HighWaterTokens: 1})
 
 	for i := 0; i < 8; i++ {
 		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
@@ -221,7 +222,7 @@ func TestMaybeCompactCarriesPreviousSummaryForwardOnNextEviction(t *testing.T) {
 	}
 
 	summarizer2, bodies2 := newFakeSummarizer(t, "second summary")
-	compactor2 := NewWindowCompactor(repo, summarizer2, 50, 1)
+	compactor2 := NewWindowCompactor(repo, summarizer2, WindowCompactorConfig{LowWaterTokens: 50, HighWaterTokens: 1})
 
 	for i := 0; i < 8; i++ { // enough new turns to cross the low-water mark again
 		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
@@ -244,5 +245,72 @@ func TestMaybeCompactCarriesPreviousSummaryForwardOnNextEviction(t *testing.T) {
 	}
 	if summary != "second summary" {
 		t.Fatalf("expected the rolling summary to be replaced with the new one, got %q", summary)
+	}
+}
+
+func TestCompactBeforeScheduledRunEvictsEveryTurnWhenIdle(t *testing.T) {
+	repo := newCompactorTestTraceRepo(t)
+	summarizer, bodies := newFakeSummarizer(t, "checks so far")
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{
+		LowWaterTokens: 10000, HighWaterTokens: 10000, ScheduledRunTargetTokens: 5,
+	})
+
+	for i := 0; i < 3; i++ {
+		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
+	}
+
+	if err := compactor.CompactBeforeScheduledRun(context.Background(), compactorTestUserID, compactorTestDialogID, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bodies:
+	default:
+		t.Fatal("expected the summarizer to be called")
+	}
+
+	windowStart, summary, err := repo.GetCompactionState(compactorTestUserID, compactorTestDialogID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary != "checks so far" {
+		t.Fatalf("unexpected summary %q", summary)
+	}
+	replay, err := repo.GetEventsFrom(compactorTestUserID, compactorTestDialogID, windowStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replay) != 0 {
+		t.Fatalf("expected an empty live window, got %d events", len(replay))
+	}
+
+	// The next appended turn must land inside the new window.
+	appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
+	if n, err := repo.CountUserTurns(compactorTestUserID, compactorTestDialogID, windowStart); err != nil || n != 1 {
+		t.Fatalf("expected the next turn to open the window, got %d (err %v)", n, err)
+	}
+}
+
+func TestCompactBeforeScheduledRunSkipsRecentlyActiveDialog(t *testing.T) {
+	repo := newCompactorTestTraceRepo(t)
+	summarizer, bodies := newFakeSummarizer(t, "should not be used")
+	compactor := NewWindowCompactor(repo, summarizer, WindowCompactorConfig{
+		LowWaterTokens: 10000, HighWaterTokens: 10000, ScheduledRunTargetTokens: 5,
+	})
+
+	for i := 0; i < 3; i++ {
+		appendUserModelTurn(t, repo, compactorTestUserID, compactorTestDialogID, turnText, turnText)
+	}
+
+	// The user just chatted: their prompt cache may still be warm.
+	if err := compactor.CompactBeforeScheduledRun(context.Background(), compactorTestUserID, compactorTestDialogID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bodies:
+		t.Fatal("expected no compaction for a recently active dialog")
+	default:
+	}
+	if windowStart, _, _ := repo.GetCompactionState(compactorTestUserID, compactorTestDialogID); windowStart != 0 {
+		t.Fatalf("expected window untouched, got start %d", windowStart)
 	}
 }

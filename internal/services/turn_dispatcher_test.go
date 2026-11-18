@@ -327,3 +327,66 @@ func TestTurnDispatcherCancelDialogStopsRunningTurnAndDiscardsPending(t *testing
 		t.Fatalf("expected the coalesced-but-never-run input to be discarded on cancel, got %#v", pending)
 	}
 }
+
+func TestTryRunExclusiveRefusesWhileATurnIsRunning(t *testing.T) {
+	h := newTurnDispatcherHarness(t)
+
+	started := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	h.fake.runFn = func(ctx context.Context, user models.User, mctx TurnContext, inputs []UserInput, streamer *telegram_utils.TelegramStreamer) (string, error) {
+		started <- struct{}{}
+		<-proceed
+		return "", nil
+	}
+	if err := h.dispatcher.Submit(context.Background(), h.user, testDialogID, 1, llm.Message{Role: llm.RoleUser, Content: "chat"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	called := false
+	ran, err := h.dispatcher.TryRunExclusive(context.Background(), h.user, testDialogID, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if err != nil || ran || called {
+		t.Fatalf("expected exclusive run to be refused while a chat turn is active, got ran=%v called=%v err=%v", ran, called, err)
+	}
+
+	close(proceed)
+	waitUntil(t, 2*time.Second, func() bool { return !h.dispatcher.IsActive(h.user.Id, testDialogID) })
+
+	ran, err = h.dispatcher.TryRunExclusive(context.Background(), h.user, testDialogID, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if err != nil || !ran || !called {
+		t.Fatalf("expected exclusive run once the dialog is idle, got ran=%v called=%v err=%v", ran, called, err)
+	}
+	if h.dispatcher.IsActive(h.user.Id, testDialogID) {
+		t.Fatal("expected the dialog to be released after the exclusive run")
+	}
+}
+
+func TestTryRunExclusiveQueuesChatMessagesAndRunsThemAfterwards(t *testing.T) {
+	h := newTurnDispatcherHarness(t)
+	key := dialogKey(h.user, testDialogID)
+
+	ran, err := h.dispatcher.TryRunExclusive(context.Background(), h.user, testDialogID, func(context.Context) error {
+		// The user writes while the scheduled work holds the dialog.
+		if err := h.dispatcher.Submit(context.Background(), h.user, testDialogID, 1, llm.Message{Role: llm.RoleUser, Content: "during"}, nil); err != nil {
+			t.Error(err)
+		}
+		if n := h.fake.callCountForDialog(key); n != 0 {
+			t.Errorf("expected no chat turn to start while held exclusively, got %d", n)
+		}
+		return nil
+	})
+	if err != nil || !ran {
+		t.Fatalf("ran=%v err=%v", ran, err)
+	}
+
+	waitUntil(t, 2*time.Second, func() bool { return !h.dispatcher.IsActive(h.user.Id, testDialogID) })
+	if got := h.fake.allMessagesForDialog(key); len(got) != 1 || got[0] != "during" {
+		t.Fatalf("expected the queued message to run after the exclusive hold, got %#v", got)
+	}
+}

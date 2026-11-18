@@ -125,8 +125,8 @@ func TestCompactionStateDefaultsThenPersistsAfterAdvance(t *testing.T) {
 		t.Fatalf("expected default (0, \"\") for a dialog with no compaction yet, got (%d, %q)", windowStart, summary)
 	}
 
-	if err := repo.AdvanceCompaction(userID, dialogID, 3, "earlier turns summarized"); err != nil {
-		t.Fatalf("AdvanceCompaction: %v", err)
+	if applied, err := repo.AdvanceCompaction(userID, dialogID, 0, 3, "earlier turns summarized"); err != nil || !applied {
+		t.Fatalf("AdvanceCompaction: applied=%v err=%v", applied, err)
 	}
 
 	windowStart, summary, err = repo.GetCompactionState(userID, dialogID)
@@ -138,8 +138,8 @@ func TestCompactionStateDefaultsThenPersistsAfterAdvance(t *testing.T) {
 	}
 
 	// A second advance must overwrite, not duplicate, the (user_id, dialog_id) row.
-	if err := repo.AdvanceCompaction(userID, dialogID, 9, "later turns summarized too"); err != nil {
-		t.Fatalf("AdvanceCompaction (second): %v", err)
+	if applied, err := repo.AdvanceCompaction(userID, dialogID, 3, 9, "later turns summarized too"); err != nil || !applied {
+		t.Fatalf("AdvanceCompaction (second): applied=%v err=%v", applied, err)
 	}
 	windowStart, summary, err = repo.GetCompactionState(userID, dialogID)
 	if err != nil {
@@ -147,5 +147,29 @@ func TestCompactionStateDefaultsThenPersistsAfterAdvance(t *testing.T) {
 	}
 	if windowStart != 9 || summary != "later turns summarized too" {
 		t.Fatalf("expected (9, %q), got (%d, %q)", "later turns summarized too", windowStart, summary)
+	}
+}
+
+func TestAdvanceCompactionDiscardsStaleWrite(t *testing.T) {
+	const userID, dialogID = int64(1), int64(1)
+	repo := newTestTraceRepo(t, userID)
+
+	if applied, err := repo.AdvanceCompaction(userID, dialogID, 0, 5, "fresh"); err != nil || !applied {
+		t.Fatalf("first advance: applied=%v err=%v", applied, err)
+	}
+	// A concurrent compaction that also read window start 0 must not overwrite.
+	applied, err := repo.AdvanceCompaction(userID, dialogID, 0, 3, "stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied {
+		t.Fatal("expected the stale advance to be discarded")
+	}
+	windowStart, summary, err := repo.GetCompactionState(userID, dialogID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowStart != 5 || summary != "fresh" {
+		t.Fatalf("expected (5, \"fresh\") to survive, got (%d, %q)", windowStart, summary)
 	}
 }

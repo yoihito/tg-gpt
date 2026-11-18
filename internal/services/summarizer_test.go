@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -182,5 +183,39 @@ func TestSummarizerSkipsEmptyTranscript(t *testing.T) {
 		if err != nil || summary != "" {
 			t.Fatalf("got %q, %v", summary, err)
 		}
+	}
+}
+
+func TestRenderSummaryContentIncludesNotifiedMessages(t *testing.T) {
+	events := []models.TraceEvent{
+		summaryEvent(t, models.EventTypeUserMsg, models.UserMsgPayload{Content: "[Scheduled reminder action triggered]"}),
+		summaryEvent(t, models.EventTypeModelMsg, models.ModelMsgPayload{ToolCalls: []llm.ToolCall{
+			{ID: "c1", Name: "web_search", Arguments: `{"query":"flight prices"}`},
+		}}),
+		summaryEvent(t, models.EventTypeToolResult, models.ToolResultPayload{ToolCallID: "c1", Name: "web_search", Result: "results"}),
+		summaryEvent(t, models.EventTypeModelMsg, models.ModelMsgPayload{ToolCalls: []llm.ToolCall{
+			{ID: "c2", Name: "notify_user", Arguments: `{"message":"Prices dropped to $300"}`},
+		}}),
+		summaryEvent(t, models.EventTypeToolResult, models.ToolResultPayload{ToolCallID: "c2", Name: "notify_user", Result: "Message queued for delivery."}),
+	}
+	events[3].CreatedAt = time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC).Unix()
+
+	var texts []string
+	for _, part := range renderSummaryContent(events) {
+		if part.OfInputText != nil {
+			texts = append(texts, part.OfInputText.Text)
+		}
+	}
+	joined := strings.Join(texts, "")
+	for _, want := range []string{
+		`Assistant called web_search({"query":"flight prices"})`,
+		"Assistant notified the user at 2026-11-17 09:30 UTC: Prices dropped to $300",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in transcript, got:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "Message queued for delivery.") {
+		t.Fatalf("expected notify_user's delivery ack to be omitted, got:\n%s", joined)
 	}
 }

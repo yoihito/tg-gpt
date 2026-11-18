@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -313,8 +314,9 @@ func TestReminderSchedulerDoesNotDoubleFireAConcurrentlyClaimedReminder(t *testi
 
 type scheduledRunnerFunc func(context.Context, models.User, models.Reminder) (bool, string, error)
 
-func (f scheduledRunnerFunc) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (bool, string, error) {
-	return f(ctx, user, reminder)
+func (f scheduledRunnerFunc) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error) {
+	notified, message, err := f(ctx, user, reminder)
+	return ScheduledActionResult{Notified: notified, Message: message}, err
 }
 
 func TestFireScheduledActionSkipsSendWhenAgentHasNothingToReport(t *testing.T) {
@@ -562,5 +564,73 @@ func TestSchedulerKeepsActionsSequentialPerUser(t *testing.T) {
 	case <-started:
 		t.Fatal("two actions ran concurrently for the same user")
 	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+type busyGate struct{}
+
+func (busyGate) TryRunExclusive(context.Context, models.User, int64, func(context.Context) error) (bool, error) {
+	return false, nil
+}
+
+func TestReminderSchedulerLeavesReminderDueWhenDialogBusy(t *testing.T) {
+	repos := newReminderTestRepos(t)
+	fakeTg := newFakeTelegramServer(t)
+	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, repos.prefRepo, NewTraceStore(repos.traceRepo), newTestBot(t, fakeTg.server.URL))
+	scheduler.SetDialogGate(busyGate{})
+	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
+		UserID: reminderTestUserID, DialogID: 42, Message: "drink water", RemindAt: time.Now().Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler.checkAndFireReminders(context.Background())
+	scheduler.wg.Wait()
+
+	if sent := fakeTg.sentMessages(); len(sent) != 0 {
+		t.Fatalf("expected nothing sent while the dialog is busy, got %#v", sent)
+	}
+	reminder, err := repos.reminderRepo.GetReminderByID(id, reminderTestUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reminder.IsProcessing || reminder.IsFired {
+		t.Fatal("a reminder deferred for a busy dialog must stay unclaimed and due")
+	}
+}
+
+type discardTrackingRunner struct{ discarded atomic.Bool }
+
+func (r *discardTrackingRunner) RunScheduledAction(context.Context, models.User, models.Reminder) (ScheduledActionResult, error) {
+	return ScheduledActionResult{
+		Notified: true,
+		Message:  "scheduled answer",
+		Discard:  func() error { r.discarded.Store(true); return nil },
+	}, nil
+}
+
+func TestFailedScheduledDeliveryDiscardsTheRun(t *testing.T) {
+	repos := newReminderTestRepos(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`))
+	}))
+	defer server.Close()
+	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, repos.prefRepo, NewTraceStore(repos.traceRepo), newTestBot(t, server.URL))
+	runner := &discardTrackingRunner{}
+	scheduler.SetScheduledActionRunner(runner)
+	if _, err := repos.reminderRepo.CreateReminder(models.Reminder{
+		UserID: reminderTestUserID, Message: "action", ActionType: models.ReminderActionPrompt,
+		RemindAt: time.Now().Add(-time.Minute), RecurrenceInterval: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler.checkAndFireReminders(context.Background())
+	scheduler.wg.Wait()
+
+	if !runner.discarded.Load() {
+		t.Fatal("expected an undelivered run to be discarded so the retry doesn't think it was reported")
 	}
 }

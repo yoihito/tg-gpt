@@ -206,21 +206,31 @@ func (r *TraceRepo) GetCompactionState(userID, dialogID int64) (int64, string, e
 }
 
 // AdvanceCompaction records that everything before newWindowStart has been folded into
-// newSummary, so future replays start there instead of from the beginning.
-func (r *TraceRepo) AdvanceCompaction(userID, dialogID, newWindowStart int64, newSummary string) error {
-	_, err := r.db.Exec(
+// newSummary, so future replays start there instead of from the beginning. The write is
+// conditional on the window still starting at expectedWindowStart (the value the caller
+// read via GetCompactionState): compaction is a slow summarizer round-trip, and if
+// another compaction for the same dialog advanced the window meanwhile, this one's
+// summary was built from a stale base and is discarded. applied reports whether the
+// write happened.
+func (r *TraceRepo) AdvanceCompaction(userID, dialogID, expectedWindowStart, newWindowStart int64, newSummary string) (applied bool, err error) {
+	res, err := r.db.Exec(
 		`INSERT INTO dialog_compaction (user_id, dialog_id, window_start_turn_index, rolling_summary, updated_at)
 		 VALUES (?, ?, ?, ?, strftime('%s', 'now'))
 		 ON CONFLICT (user_id, dialog_id) DO UPDATE SET
 		   window_start_turn_index = excluded.window_start_turn_index,
 		   rolling_summary = excluded.rolling_summary,
-		   updated_at = excluded.updated_at`,
-		userID, dialogID, newWindowStart, newSummary,
+		   updated_at = excluded.updated_at
+		 WHERE dialog_compaction.window_start_turn_index = ?`,
+		userID, dialogID, newWindowStart, newSummary, expectedWindowStart,
 	)
 	if err != nil {
-		return fmt.Errorf("advance compaction: %w", err)
+		return false, fmt.Errorf("advance compaction: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("advance compaction rows affected: %w", err)
+	}
+	return n > 0, nil
 }
 
 // PopLatestExchange removes and returns the most recent user_msg event and any subsequent
@@ -275,6 +285,22 @@ func (r *TraceRepo) PopLatestExchange(userID, dialogID int64) (models.TraceEvent
 		return models.TraceEvent{}, err
 	}
 	return userMsg, nil
+}
+
+// DeleteFromEvent deletes the event with id fromEventID and every later event in the
+// same dialog (turn_index >= its turn_index). A missing id deletes nothing.
+func (r *TraceRepo) DeleteFromEvent(userID, dialogID, fromEventID int64) error {
+	_, err := r.db.Exec(
+		`DELETE FROM trace_events
+		 WHERE user_id = ? AND dialog_id = ? AND turn_index >= (
+		   SELECT turn_index FROM trace_events WHERE id = ? AND user_id = ? AND dialog_id = ?
+		 )`,
+		userID, dialogID, fromEventID, userID, dialogID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete from event: %w", err)
+	}
+	return nil
 }
 
 func (r *TraceRepo) DeleteAllForUser(userID int64) error {

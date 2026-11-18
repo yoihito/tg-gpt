@@ -18,9 +18,26 @@ const reminderWorkers = 4
 
 type ScheduledActionRunner interface {
 	// RunScheduledAction runs the scheduled prompt and reports whether the agent decided
-	// there was anything worth telling the user (via its notify_user tool) — notified is
-	// false, with an empty message, whenever the agent checked but found nothing new.
-	RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (notified bool, message string, err error)
+	// there was anything worth telling the user (via its notify_user tool) — Notified is
+	// false, with an empty Message, whenever the agent checked but found nothing new. On
+	// error, the run must leave no trace of itself behind.
+	RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error)
+}
+
+type ScheduledActionResult struct {
+	Notified bool
+	Message  string
+	// Discard removes everything the run wrote to the dialog's trace. The scheduler
+	// calls it when Message could not be delivered: otherwise the retry would see its
+	// own earlier notify_user call in history, conclude the news was already reported,
+	// and stay silent — losing the message for good. Nil means nothing to discard.
+	Discard func() error
+}
+
+// DialogGate serializes non-chat work on a dialog with its chat turns — satisfied by
+// *TurnDispatcher. ran=false means a turn is active and fn was not called.
+type DialogGate interface {
+	TryRunExclusive(ctx context.Context, user models.User, dialogID int64, fn func(context.Context) error) (ran bool, err error)
 }
 
 // ReminderScheduler owns the reminder lifecycle once a reminder exists: polling for due
@@ -33,6 +50,7 @@ type ReminderScheduler struct {
 	trace        *TraceStore
 	bot          *tele.Bot
 	actionRunner ScheduledActionRunner
+	dialogGate   DialogGate
 
 	ticker          *time.Ticker
 	cancel          context.CancelFunc
@@ -64,6 +82,12 @@ func NewReminderScheduler(
 
 func (s *ReminderScheduler) SetScheduledActionRunner(actionRunner ScheduledActionRunner) {
 	s.actionRunner = actionRunner
+}
+
+// SetDialogGate makes every reminder fire as an exclusive turn of its dialog. Without
+// it (tests), reminders fire directly.
+func (s *ReminderScheduler) SetDialogGate(gate DialogGate) {
+	s.dialogGate = gate
 }
 
 func (s *ReminderScheduler) StartScheduler(ctx context.Context) error {
@@ -146,7 +170,33 @@ func (s *ReminderScheduler) checkAndFireReminders(ctx context.Context) {
 	}
 }
 
+// fireReminder runs the reminder as an exclusive turn of its dialog: both kinds write to
+// the dialog's trace, and interleaving those writes with a running chat turn would split
+// that turn's tool-call/tool-result pairs and corrupt every later replay. If the dialog
+// is busy, the reminder is left unclaimed and still due, so the next tick retries it.
 func (s *ReminderScheduler) fireReminder(ctx context.Context, reminder models.Reminder) {
+	user, err := s.userRepo.GetUser(reminder.UserID)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to get user for reminder", "error", err, "user_id", reminder.UserID)
+		return
+	}
+
+	fire := func(ctx context.Context) error {
+		s.fireClaimed(ctx, user, reminder)
+		return nil
+	}
+	if s.dialogGate == nil {
+		_ = fire(ctx)
+		return
+	}
+	ran, _ := s.dialogGate.TryRunExclusive(ctx, user, reminder.DialogID, fire)
+	if !ran {
+		slog.InfoContext(ctx, "Dialog busy; deferring reminder to next tick",
+			"reminder_id", reminder.ID, "user_id", reminder.UserID, "dialog_id", reminder.DialogID)
+	}
+}
+
+func (s *ReminderScheduler) fireClaimed(ctx context.Context, user models.User, reminder models.Reminder) {
 	slog.InfoContext(ctx, "Firing reminder", "reminder_id", reminder.ID, "user_id", reminder.UserID)
 
 	claimed, err := s.reminderRepo.ClaimReminder(reminder.ID, time.Now())
@@ -156,13 +206,6 @@ func (s *ReminderScheduler) fireReminder(ctx context.Context, reminder models.Re
 	}
 	if !claimed {
 		slog.InfoContext(ctx, "Reminder already claimed or closed", "reminder_id", reminder.ID)
-		return
-	}
-
-	user, err := s.userRepo.GetUser(reminder.UserID)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get user for reminder", "error", err, "user_id", reminder.UserID)
-		s.releaseReminderClaim(ctx, reminder.ID)
 		return
 	}
 
@@ -218,20 +261,25 @@ func (s *ReminderScheduler) fireScheduledAction(ctx context.Context, user models
 		return
 	}
 
-	notified, message, err := s.actionRunner.RunScheduledAction(ctx, user, reminder)
+	result, err := s.actionRunner.RunScheduledAction(ctx, user, reminder)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to run scheduled action", "error", err, "reminder_id", reminder.ID)
 		s.releaseReminderClaim(ctx, reminder.ID)
 		return
 	}
 
-	if !notified {
+	if !result.Notified {
 		slog.InfoContext(ctx, "Scheduled check completed with nothing to report", "reminder_id", reminder.ID)
 	} else {
 		deliveryCtx, cancel := context.WithTimeout(ctx, s.deliveryTimeout)
-		if err := telegram_utils.SendChunked(deliveryCtx, s.bot, &tele.User{ID: user.ChatId}, int(reminder.DialogID), message); err != nil {
+		if err := telegram_utils.SendChunked(deliveryCtx, s.bot, &tele.User{ID: user.ChatId}, int(reminder.DialogID), result.Message); err != nil {
 			cancel()
 			slog.ErrorContext(ctx, "Failed to send scheduled action result", "error", err, "reminder_id", reminder.ID)
+			if result.Discard != nil {
+				if derr := result.Discard(); derr != nil {
+					slog.ErrorContext(ctx, "Failed to discard undelivered scheduled run from trace", "error", derr, "reminder_id", reminder.ID)
+				}
+			}
 			s.releaseReminderClaim(ctx, reminder.ID)
 			return
 		}

@@ -112,6 +112,16 @@ func (t *TraceStore) PopForRetry(userID, dialogID int64) (llm.Message, int64, er
 	return msg, tgMsgID, nil
 }
 
+// DiscardTurn deletes the turn mctx began (its user_msg and everything after it). Only
+// safe while the caller holds the dialog exclusively (see TurnDispatcher.TryRunExclusive)
+// — otherwise it could also delete another turn's events appended after this one began.
+func (t *TraceStore) DiscardTurn(mctx TurnContext) error {
+	if mctx.UserTraceID == 0 {
+		return nil
+	}
+	return t.trace.DeleteFromEvent(mctx.UserID, mctx.DialogID, mctx.UserTraceID)
+}
+
 // AppendModelMsg records the assistant's response (with any tool calls) as a model_msg event.
 func (t *TraceStore) AppendModelMsg(
 	mctx TurnContext,

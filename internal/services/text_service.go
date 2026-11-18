@@ -42,18 +42,22 @@ func NewTextService(deps TextServiceDeps) *TextService {
 		reminderTools:    deps.ReminderTools,
 		webSearchService: deps.WebSearchService,
 		defaultModel:     deps.DefaultModel,
+		compactor:        deps.Compactor,
 	}
 
 	// Two Runners sharing the same client, differing only in which plugins are
 	// attached (plugins are a Runner-construction-time decision — see AsTool's doc
 	// comment for the same pattern used for sub-agents): the chat Runner also
 	// consolidates facts/preferences from what the user said, which a scheduled
-	// action's synthetic input has none of.
+	// action's synthetic input has none of. Only the chat Runner gets the after-turn
+	// high-water compactor: a scheduled run instead compacts *before* it starts (see
+	// RunScheduledAction), when its cache is cold anyway — compacting after it would
+	// just rewrite a prefix nobody reuses before the cache expires.
 	basePlugins := []Plugin{deps.MemoryPlugin, NewUsagePlugin(deps.UsersRepo)}
-	if deps.Compactor != nil {
-		basePlugins = append(basePlugins, deps.Compactor)
-	}
 	chatPlugins := append([]Plugin{}, basePlugins...)
+	if deps.Compactor != nil {
+		chatPlugins = append(chatPlugins, deps.Compactor)
+	}
 	if deps.ConsolidationPlugin != nil {
 		chatPlugins = append(chatPlugins, deps.ConsolidationPlugin)
 	}
@@ -85,6 +89,7 @@ type TextService struct {
 	reminderTools         *ReminderTools
 	webSearchService      *WebSearchService
 	defaultModel          string
+	compactor             *WindowCompactor
 	runner                *Runner
 	scheduledActionRunner *Runner
 	defaultAgent          Definition
@@ -168,8 +173,11 @@ type notifyResult struct {
 // RunScheduledAction runs the scheduled prompt in the reminder's own origin thread, so
 // a later message in that same thread can reference what it found. It reports whether
 // the agent decided there was anything worth telling the user — see notify_user in
-// buildScheduledActionToolSet.
-func (h *TextService) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (bool, string, error) {
+// buildScheduledActionToolSet. A failed run discards whatever it already wrote to the
+// trace (e.g. a notify_user call before a later iteration failed), so the retry starts
+// from the same history instead of mistaking an undelivered message for a reported one.
+// The caller must hold the dialog exclusively (ReminderScheduler does, via DialogGate).
+func (h *TextService) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error) {
 	prompt := reminder.ActionPrompt
 	if prompt == "" {
 		prompt = reminder.Message
@@ -182,13 +190,24 @@ func (h *TextService) RunScheduledAction(ctx context.Context, user models.User, 
 			prompt,
 		),
 	}
+	if h.compactor != nil {
+		// Best-effort: a failed compaction only means this run replays more history.
+		if err := h.compactor.CompactBeforeScheduledRun(ctx, user.Id, reminder.DialogID, time.Now()); err != nil {
+			slog.WarnContext(ctx, "Pre-run compaction failed; continuing with uncompacted window",
+				"error", err, "reminder_id", reminder.ID, "dialog_id", reminder.DialogID)
+		}
+	}
 	sink := &notifyResult{}
 	ctx = context.WithValue(ctx, notifyResultKey{}, sink)
-	_, err := h.runSingleInputTurn(ctx, user, reminder.DialogID, 0, msg, nil, h.scheduledActionAgent, h.scheduledActionRunner)
+	_, mctx, err := h.runSingleInputTurn(ctx, user, reminder.DialogID, 0, msg, nil, h.scheduledActionAgent, h.scheduledActionRunner)
+	discard := func() error { return h.trace.DiscardTurn(mctx) }
 	if err != nil {
-		return false, "", err
+		if derr := discard(); derr != nil {
+			slog.ErrorContext(ctx, "Failed to discard failed scheduled run from trace", "error", derr, "reminder_id", reminder.ID)
+		}
+		return ScheduledActionResult{}, err
 	}
-	return sink.notified, sink.message, nil
+	return ScheduledActionResult{Notified: sink.notified, Message: sink.message, Discard: discard}, nil
 }
 
 func extractQueryText(msg llm.Message) string {
@@ -210,7 +229,8 @@ type UserInput struct {
 }
 
 func (h *TextService) handleLLMRequest(ctx context.Context, user models.User, dialogID int64, tgUserMessageId int64, newMessage llm.Message, streamer *telegram_utils.TelegramStreamer) (string, error) {
-	return h.runSingleInputTurn(ctx, user, dialogID, tgUserMessageId, newMessage, streamer, h.defaultAgent, h.runner)
+	resp, _, err := h.runSingleInputTurn(ctx, user, dialogID, tgUserMessageId, newMessage, streamer, h.defaultAgent, h.runner)
+	return resp, err
 }
 
 func (h *TextService) buildDefaultToolSet() *ToolSet {
@@ -326,7 +346,8 @@ func (h *TextService) resolveModel(ctx context.Context, user models.User) (strin
 
 // runSingleInputTurn handles the single-user-input entry points (plain text/vision
 // messages, retries, scheduled actions): it prepares the user, begins a fresh trace
-// turn, and runs def against that one input.
+// turn, and runs def against that one input. The returned TurnContext identifies the
+// trace turn it began (zero if it never got that far), so a caller can discard it.
 func (h *TextService) runSingleInputTurn(
 	ctx context.Context,
 	user models.User,
@@ -336,7 +357,7 @@ func (h *TextService) runSingleInputTurn(
 	streamer *telegram_utils.TelegramStreamer,
 	def Definition,
 	runner *Runner,
-) (string, error) {
+) (string, TurnContext, error) {
 	slog.InfoContext(ctx, "LLM request: preparing user",
 		"user_id", user.Id,
 		"dialog_id", dialogID,
@@ -344,12 +365,12 @@ func (h *TextService) runSingleInputTurn(
 	)
 	user, err := h.PrepareUserForInput(ctx, user)
 	if err != nil {
-		return "", err
+		return "", TurnContext{}, err
 	}
 
 	modelToUse, err := h.resolveModel(ctx, user)
 	if err != nil {
-		return "", err
+		return "", TurnContext{}, err
 	}
 	def.Model = modelToUse
 
@@ -361,7 +382,7 @@ func (h *TextService) runSingleInputTurn(
 	mctx, err := h.trace.BeginTurn(user.Id, dialogID, newMessage, tgUserMessageId)
 	if err != nil {
 		slog.ErrorContext(ctx, "Error beginning turn", "error", err)
-		return "", err
+		return "", TurnContext{}, err
 	}
 
 	inputs := []UserInput{
@@ -371,7 +392,8 @@ func (h *TextService) runSingleInputTurn(
 			Message:     newMessage,
 		},
 	}
-	return h.runTurn(ctx, runner, def, user, mctx, inputs, streamer, nil)
+	resp, err := h.runTurn(ctx, runner, def, user, mctx, inputs, streamer, nil)
+	return resp, mctx, err
 }
 
 // runTurn runs def through runner and forwards its RunStream to streamer. This is the

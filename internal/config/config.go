@@ -33,6 +33,10 @@ type MemoryRetrieval struct {
 	// replayed prefix stable for most turns, which a prefix-based provider cache
 	// needs to actually help.
 	CompactionHighWaterTokens int `yaml:"compaction_high_water_tokens"`
+	// ScheduledCompactionTargetTokens is the live-window size a scheduled (recurring)
+	// action compacts down to right before it runs. Its prompt cache is always cold by
+	// then, so a small target is pure savings. Negative disables pre-run compaction.
+	ScheduledCompactionTargetTokens int `yaml:"scheduled_compaction_target_tokens"`
 }
 
 type MemoryEpisode struct {
@@ -109,6 +113,9 @@ func applyMemoryDefaults(m *MemoryConfig) {
 	}
 	if m.Retrieval.CompactionHighWaterTokens == 0 {
 		m.Retrieval.CompactionHighWaterTokens = 6000
+	}
+	if m.Retrieval.ScheduledCompactionTargetTokens == 0 {
+		m.Retrieval.ScheduledCompactionTargetTokens = 1000
 	}
 	if m.Episode.MinTurns == 0 {
 		m.Episode.MinTurns = 3

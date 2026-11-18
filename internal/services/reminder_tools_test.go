@@ -97,6 +97,57 @@ func TestReminderToolsCreateOneShotReminderPersists(t *testing.T) {
 	}
 }
 
+func TestReminderToolsCreateOneShotReminderParsesISODate(t *testing.T) {
+	repos := newReminderTestRepos(t)
+	tools := NewReminderTools(repos.reminderRepo, repos.prefRepo)
+
+	next := time.Now().Year() + 1
+	resp, err := tools.HandleToolCall(reminderTestUserID, reminderTestDialogID, llm.ToolCall{
+		Name:      "create_one_shot_reminder",
+		Arguments: fmt.Sprintf(`{"time_expression":"%d-05-18 09:00","message":"dentist","timezone":"Europe/Warsaw"}`, next),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resp, "Reminder set for") {
+		t.Fatalf("unexpected response: %q", resp)
+	}
+	reminders, err := repos.reminderRepo.GetActiveRemindersForUser(reminderTestUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reminders) != 1 {
+		t.Fatalf("expected 1 active reminder, got %d", len(reminders))
+	}
+	warsaw, _ := time.LoadLocation("Europe/Warsaw")
+	if want := time.Date(next, 5, 18, 9, 0, 0, 0, warsaw); !reminders[0].RemindAt.Equal(want) {
+		t.Fatalf("remind_at: got %v want %v", reminders[0].RemindAt, want)
+	}
+}
+
+func TestReminderToolsCreateOneShotReminderRejectsPastTime(t *testing.T) {
+	repos := newReminderTestRepos(t)
+	tools := NewReminderTools(repos.reminderRepo, repos.prefRepo)
+
+	resp, err := tools.HandleToolCall(reminderTestUserID, reminderTestDialogID, llm.ToolCall{
+		Name:      "create_one_shot_reminder",
+		Arguments: `{"time_expression":"2020-01-01 09:00","message":"too late","timezone":"UTC"}`,
+	})
+	if err != nil {
+		t.Fatalf("a past time should be reported to the model, not returned as an error: %v", err)
+	}
+	if !strings.Contains(resp, "in the past") {
+		t.Fatalf("unexpected response: %q", resp)
+	}
+	reminders, err := repos.reminderRepo.GetActiveRemindersForUser(reminderTestUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reminders) != 0 {
+		t.Fatalf("expected no reminder to be created, got %d", len(reminders))
+	}
+}
+
 func TestReminderToolsCreateOneShotReminderRejectsInvalidTimezone(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	tools := NewReminderTools(repos.reminderRepo, repos.prefRepo)

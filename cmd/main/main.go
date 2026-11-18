@@ -93,8 +93,11 @@ func main() {
 	)
 	windowCompactor := services.NewWindowCompactor(
 		traceRepo, summarizer,
-		appConfig.Memory.Retrieval.CompactionLowWaterTokens,
-		appConfig.Memory.Retrieval.CompactionHighWaterTokens,
+		services.WindowCompactorConfig{
+			LowWaterTokens:           appConfig.Memory.Retrieval.CompactionLowWaterTokens,
+			HighWaterTokens:          appConfig.Memory.Retrieval.CompactionHighWaterTokens,
+			ScheduledRunTargetTokens: appConfig.Memory.Retrieval.ScheduledCompactionTargetTokens,
+		},
 	)
 	consolidator := services.NewMemoryConsolidator(
 		prefRepo, factRepo, embedder, extractor,
@@ -149,6 +152,7 @@ func main() {
 		Client: llmClientProxy.OpenaiClient,
 	}
 	turnDispatcher := services.NewTurnDispatcher(db, pendingInputRepo, traceStore, textService)
+	reminderScheduler.SetDialogGate(turnDispatcher)
 
 	b.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
 		return func(c tele.Context) error {

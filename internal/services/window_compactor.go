@@ -3,7 +3,9 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"time"
 
 	"vadimgribanov.com/tg-gpt/internal/llm"
 	"vadimgribanov.com/tg-gpt/internal/models"
@@ -21,19 +23,48 @@ import (
 // a rolling summary via Summarizer rather than dropping it. Between evictions — the vast
 // majority of turns — the window is pure append: the exact stable-prefix behavior a
 // prefix-based cache needs.
+//
+// Scheduled (recurring) actions are the exception: they fire hours apart, far past any
+// provider prompt-cache lifetime, so their prefix is cold every run and stability buys
+// nothing. For them, CompactBeforeScheduledRun compacts inline before the run, down to a
+// much smaller target, since a cold prefix makes rewriting it free.
 type WindowCompactor struct {
-	trace           *repositories.TraceRepo
-	summarizer      *Summarizer
-	lowWaterTokens  int64
-	highWaterTokens int64
+	trace                 *repositories.TraceRepo
+	summarizer            *Summarizer
+	lowWaterTokens        int64
+	highWaterTokens       int64
+	scheduledTargetTokens int64
+	scheduledMinIdle      time.Duration
 }
 
-func NewWindowCompactor(trace *repositories.TraceRepo, summarizer *Summarizer, lowWaterTokens, highWaterTokens int) *WindowCompactor {
+// DefaultScheduledRunMinIdle is how long a dialog must have been quiet before a
+// scheduled run compacts it. OpenAI's automatic prompt cache typically lives 5–10
+// minutes of inactivity; if the user chatted in the thread more recently than this,
+// their cached prefix may still be warm and rewriting it would throw that away.
+const DefaultScheduledRunMinIdle = 10 * time.Minute
+
+type WindowCompactorConfig struct {
+	LowWaterTokens  int
+	HighWaterTokens int
+	// ScheduledRunTargetTokens is the (estimated) live-window size a scheduled run
+	// compacts down to before it starts. 0 disables pre-run compaction.
+	ScheduledRunTargetTokens int
+	// ScheduledRunMinIdle defaults to DefaultScheduledRunMinIdle when zero.
+	ScheduledRunMinIdle time.Duration
+}
+
+func NewWindowCompactor(trace *repositories.TraceRepo, summarizer *Summarizer, cfg WindowCompactorConfig) *WindowCompactor {
+	minIdle := cfg.ScheduledRunMinIdle
+	if minIdle == 0 {
+		minIdle = DefaultScheduledRunMinIdle
+	}
 	return &WindowCompactor{
-		trace:           trace,
-		summarizer:      summarizer,
-		lowWaterTokens:  int64(lowWaterTokens),
-		highWaterTokens: int64(highWaterTokens),
+		trace:                 trace,
+		summarizer:            summarizer,
+		lowWaterTokens:        int64(cfg.LowWaterTokens),
+		highWaterTokens:       int64(cfg.HighWaterTokens),
+		scheduledTargetTokens: int64(cfg.ScheduledRunTargetTokens),
+		scheduledMinIdle:      minIdle,
 	}
 }
 
@@ -76,67 +107,128 @@ func (w *WindowCompactor) MaybeCompact(ctx context.Context, userID, dialogID, cu
 	if w.highWaterTokens <= 0 || currentInputTokens <= w.highWaterTokens {
 		return
 	}
+	if err := w.compact(ctx, userID, dialogID, compactOptions{
+		targetTokens:   w.lowWaterTokens,
+		keepLatestTurn: true,
+		reason:         "high_water",
+	}); err != nil {
+		slog.WarnContext(ctx, "WindowCompactor: compaction failed", "error", err, "user_id", userID, "dialog_id", dialogID)
+	}
+}
 
+// CompactBeforeScheduledRun shrinks the live window to ScheduledRunTargetTokens right
+// before a scheduled action runs. Because the scheduled run's prompt cache is cold
+// anyway, rewriting the prefix costs nothing, while every token left in the window is
+// paid uncached on the run's first model call. Unlike MaybeCompact it may evict every
+// turn — what earlier checks found and reported survives in the rolling summary (see
+// renderToolCall). Skipped when the dialog saw activity within ScheduledRunMinIdle, so
+// a user mid-conversation in the thread keeps their warm cache. Synchronous: nobody is
+// waiting on a scheduled run's latency, and the run must see the compacted window.
+func (w *WindowCompactor) CompactBeforeScheduledRun(ctx context.Context, userID, dialogID int64, now time.Time) error {
+	if w.scheduledTargetTokens <= 0 {
+		return nil
+	}
+	return w.compact(ctx, userID, dialogID, compactOptions{
+		targetTokens: w.scheduledTargetTokens,
+		minIdle:      w.scheduledMinIdle,
+		now:          now,
+		reason:       "scheduled_run",
+	})
+}
+
+type compactOptions struct {
+	// targetTokens is the estimated live-window size to evict down to.
+	targetTokens int64
+	// keepLatestTurn forbids evicting the most recent turn even if it alone exceeds
+	// targetTokens.
+	keepLatestTurn bool
+	// minIdle, when > 0, skips compaction if the dialog's newest event is younger than
+	// this relative to now.
+	minIdle time.Duration
+	now     time.Time
+	reason  string
+}
+
+func (w *WindowCompactor) compact(ctx context.Context, userID, dialogID int64, opts compactOptions) error {
 	windowStart, prevSummary, err := w.trace.GetCompactionState(userID, dialogID)
 	if err != nil {
-		slog.WarnContext(ctx, "WindowCompactor: read compaction state failed", "error", err, "user_id", userID, "dialog_id", dialogID)
-		return
+		return fmt.Errorf("read compaction state: %w", err)
 	}
 
 	events, err := w.trace.GetEventsFrom(userID, dialogID, windowStart)
 	if err != nil {
-		slog.WarnContext(ctx, "WindowCompactor: read window events failed", "error", err, "user_id", userID, "dialog_id", dialogID)
-		return
+		return fmt.Errorf("read window events: %w", err)
 	}
 	if len(events) == 0 {
-		return
+		return nil
+	}
+	if opts.minIdle > 0 {
+		lastActivity := time.Unix(events[len(events)-1].CreatedAt, 0)
+		if opts.now.Sub(lastActivity) < opts.minIdle {
+			return nil
+		}
 	}
 
 	groups, startIdx := groupEventsByTurn(events)
-	if len(groups) <= 1 {
-		// Nothing to evict while still keeping at least the most recent turn.
-		return
+	keep := 0
+	if opts.keepLatestTurn {
+		keep = 1
+	}
+	if len(groups) <= keep {
+		return nil
 	}
 
 	var total int64
 	for _, g := range groups {
 		total += g.tokens
 	}
-	if total <= w.lowWaterTokens {
-		// The window's own content is already small — whatever pushed
-		// currentInputTokens over the high-water mark lives elsewhere (system
-		// prompt, preferences, rolling summary), and evicting more live turns
-		// wouldn't help.
-		return
+	if total <= opts.targetTokens {
+		// The window's own content is already small — whatever made the prompt big
+		// lives elsewhere (system prompt, preferences, rolling summary), and evicting
+		// more live turns wouldn't help.
+		return nil
 	}
 
 	remaining := total
 	boundary := 0
-	for boundary < len(groups)-1 && remaining > w.lowWaterTokens {
+	for boundary < len(groups)-keep && remaining > opts.targetTokens {
 		remaining -= groups[boundary].tokens
 		boundary++
 	}
 
-	newWindowStart := groups[boundary].turnIndex
-	evicted := events[:startIdx[boundary]]
+	var newWindowStart int64
+	var evicted []models.TraceEvent
+	if boundary == len(groups) {
+		// Everything goes; the next appended event (turn_index MAX+1) opens the window.
+		newWindowStart = events[len(events)-1].TurnIndex + 1
+		evicted = events
+	} else {
+		newWindowStart = groups[boundary].turnIndex
+		evicted = events[:startIdx[boundary]]
+	}
 	if len(evicted) == 0 {
-		return
+		return nil
 	}
 
 	newSummary, err := w.summarizer.Compact(ctx, prevSummary, evicted)
 	if err != nil {
-		slog.WarnContext(ctx, "WindowCompactor: compaction summary failed", "error", err, "user_id", userID, "dialog_id", dialogID)
-		return
+		return fmt.Errorf("compaction summary: %w", err)
 	}
 
-	if err := w.trace.AdvanceCompaction(userID, dialogID, newWindowStart, newSummary); err != nil {
-		slog.WarnContext(ctx, "WindowCompactor: advance compaction failed", "error", err, "user_id", userID, "dialog_id", dialogID)
-		return
+	applied, err := w.trace.AdvanceCompaction(userID, dialogID, windowStart, newWindowStart, newSummary)
+	if err != nil {
+		return err
+	}
+	if !applied {
+		slog.InfoContext(ctx, "Dialog window compaction discarded: window advanced concurrently",
+			"user_id", userID, "dialog_id", dialogID, "reason", opts.reason)
+		return nil
 	}
 	slog.InfoContext(ctx, "Dialog window compacted",
-		"user_id", userID, "dialog_id", dialogID,
+		"user_id", userID, "dialog_id", dialogID, "reason", opts.reason,
 		"evicted_turns", boundary, "evicted_tokens_est", total-remaining, "new_window_start", newWindowStart,
 	)
+	return nil
 }
 
 type turnGroup struct {

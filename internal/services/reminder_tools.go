@@ -47,7 +47,7 @@ func (s *ReminderTools) GetReminderTools() []llm.Tool {
 				"properties": map[string]interface{}{
 					"time_expression": map[string]interface{}{
 						"type":        "string",
-						"description": "Natural language time: 'in 5 minutes', 'tomorrow at 3pm', 'next Monday at 9am'.",
+						"description": "When to fire, in the user's local time. For a specific date use ISO 'YYYY-MM-DD HH:MM' (e.g. '2027-05-18 09:00'); relative English expressions also work: 'in 5 minutes', 'tomorrow at 3pm', 'next Monday at 9am'.",
 					},
 					"message": map[string]interface{}{
 						"type":        "string",
@@ -181,9 +181,17 @@ func (s *ReminderTools) handleCreateOneShotReminder(userID, dialogID int64, argu
 		return fmt.Sprintf("Cannot create reminder: %s. Ask the user for their IANA timezone (e.g. 'Europe/Berlin').", err), nil
 	}
 
-	parsedTime, err := s.timeParser.ParseTimeOnly(args.TimeExpression, time.Now().In(loc), loc)
+	now := time.Now().In(loc)
+	parsedTime, err := s.timeParser.ParseTimeOnly(args.TimeExpression, now, loc)
 	if err != nil {
 		return fmt.Sprintf("Could not understand time expression %q. Ask the user to rephrase.", args.TimeExpression), nil
+	}
+	// A past time would fire on the next scheduler tick — almost always a misparse or
+	// a wrong date, never what the user asked for. Small slack for "in 0 minutes"-style
+	// expressions and clock skew.
+	if parsedTime.Before(now.Add(-time.Minute)) {
+		return fmt.Sprintf("Time expression %q resolves to %s, which is in the past. Use an ISO timestamp like '2027-05-18 09:00' or ask the user to clarify.",
+			args.TimeExpression, parsedTime.In(loc).Format("Mon Jan 2, 2006 at 3:04 PM MST")), nil
 	}
 
 	id, err := s.reminderRepo.CreateReminder(models.Reminder{

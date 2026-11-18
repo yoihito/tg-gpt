@@ -276,15 +276,15 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 		ID: 1, UserID: h.user.Id, DialogID: testDialogID,
 		Message: "check news", ActionType: models.ReminderActionPrompt, ActionPrompt: "check for news",
 	}
-	notified, message, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
+	result, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !notified {
+	if !result.Notified {
 		t.Fatal("expected notified=true after the model called notify_user")
 	}
-	if message != "breaking news!" {
-		t.Fatalf("message: got %q", message)
+	if result.Message != "breaking news!" {
+		t.Fatalf("message: got %q", result.Message)
 	}
 
 	events := h.traceEvents(t, testDialogID)
@@ -297,6 +297,18 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 	if !sawToolResult {
 		t.Fatal("expected the notify_user call to be recorded in the origin thread's trace")
 	}
+
+	// An undelivered result must be discardable, so a retry doesn't see the
+	// notify_user call and conclude the news was already reported.
+	if result.Discard == nil {
+		t.Fatal("expected a Discard func")
+	}
+	if err := result.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if left := h.traceEvents(t, testDialogID); len(left) != 0 {
+		t.Fatalf("expected Discard to remove the whole run from the trace, %d events left", len(left))
+	}
 }
 
 func TestTextServiceIntegrationRunScheduledActionSkipsWhenNoToolCall(t *testing.T) {
@@ -308,12 +320,12 @@ func TestTextServiceIntegrationRunScheduledActionSkipsWhenNoToolCall(t *testing.
 		ID: 1, UserID: h.user.Id, DialogID: testDialogID,
 		Message: "check news", ActionType: models.ReminderActionPrompt, ActionPrompt: "check for news",
 	}
-	notified, message, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
+	result, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notified {
-		t.Fatalf("expected notified=false when the model never called notify_user, got message %q", message)
+	if result.Notified {
+		t.Fatalf("expected notified=false when the model never called notify_user, got message %q", result.Message)
 	}
 }
 

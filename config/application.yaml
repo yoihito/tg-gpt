@@ -23,5 +23,6 @@ memory:
     episodes_top_k: 2
     compaction_low_water_tokens: 3000
     compaction_high_water_tokens: 6000
+    scheduled_compaction_target_tokens: 1000
   episode:
     min_turns: 3

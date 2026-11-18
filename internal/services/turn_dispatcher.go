@@ -58,6 +58,9 @@ type activeConversation struct {
 	cancel        context.CancelFunc
 	pendingSignal bool
 	streamers     map[int64]*telegram_utils.TelegramStreamer
+	// user is the latest user snapshot from Submit, so a TryRunExclusive holder can
+	// hand the dialog off to a regular run loop for messages that queued up behind it.
+	user models.User
 }
 
 func NewTurnDispatcher(
@@ -102,6 +105,7 @@ func (r *TurnDispatcher) Submit(
 	r.mu.Lock()
 	if active := r.active[key]; active != nil {
 		active.pendingSignal = true
+		active.user = user
 		if streamer != nil {
 			active.streamers[tgMessageID] = streamer
 		}
@@ -122,6 +126,56 @@ func (r *TurnDispatcher) Submit(
 
 	go r.run(runCtx, key, user, active)
 	return nil
+}
+
+// TryRunExclusive runs fn as the dialog's current turn — for work that isn't driven by
+// a user message (reminders, scheduled actions) but still writes to the dialog's trace
+// and so must not interleave with a running chat turn. If a turn is already active it
+// returns ran=false immediately without calling fn; the caller is expected to retry
+// later rather than block. Messages the user sends while fn runs queue up as pending
+// inputs exactly as they would behind a chat turn, and are picked up by a regular run
+// loop once fn returns. /cancel (CancelDialog) cancels fn's context.
+func (r *TurnDispatcher) TryRunExclusive(ctx context.Context, user models.User, dialogID int64, fn func(context.Context) error) (ran bool, err error) {
+	key := conversationKey{userID: user.Id, dialogID: dialogID}
+	runCtx, cancel := context.WithCancel(ctx)
+
+	r.mu.Lock()
+	if r.active[key] != nil {
+		r.mu.Unlock()
+		cancel()
+		return false, nil
+	}
+	active := &activeConversation{
+		cancel:    cancel,
+		streamers: make(map[int64]*telegram_utils.TelegramStreamer),
+		user:      user,
+	}
+	r.active[key] = active
+	r.mu.Unlock()
+
+	defer func() {
+		cancel()
+		r.releaseExclusive(ctx, key, active)
+	}()
+	return true, fn(runCtx)
+}
+
+// releaseExclusive ends a TryRunExclusive hold: if user messages queued up behind it,
+// the dialog is handed straight to a regular run loop (keeping the same active entry,
+// so no Submit can slip in and start a second loop); otherwise the dialog is freed.
+func (r *TurnDispatcher) releaseExclusive(ctx context.Context, key conversationKey, active *activeConversation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active[key] != active {
+		return
+	}
+	if !active.pendingSignal {
+		delete(r.active, key)
+		return
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	active.cancel = cancel
+	go r.run(runCtx, key, active.user, active)
 }
 
 func (r *TurnDispatcher) CancelDialog(ctx context.Context, userID, dialogID int64) error {
