@@ -25,10 +25,7 @@ func testStreamer(t *testing.T, handler http.HandlerFunc) *TelegramStreamer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	message := &tele.Message{ID: 1, Chat: &tele.Chat{ID: 10}, ThreadID: 42}
-	c := bot.NewContext(tele.Update{Message: message})
-	c.Set("requestContext", context.Background())
-	return NewTelegramStreamer(c, message)
+	return NewStreamerFactory(bot).ReplyTo(10, 42, 1)
 }
 
 func telegramOK(w http.ResponseWriter) {

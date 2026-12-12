@@ -300,14 +300,14 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 
 	// An undelivered result must be discardable, so a retry doesn't see the
 	// notify_user call and conclude the news was already reported.
-	if result.Discard == nil {
-		t.Fatal("expected a Discard func")
+	if result.Turn.UserTraceID == 0 {
+		t.Fatal("expected the run's Turn to be reported")
 	}
-	if err := result.Discard(); err != nil {
+	if err := h.traceStore.DiscardTurn(result.Turn); err != nil {
 		t.Fatal(err)
 	}
 	if left := h.traceEvents(t, testDialogID); len(left) != 0 {
-		t.Fatalf("expected Discard to remove the whole run from the trace, %d events left", len(left))
+		t.Fatalf("expected discarding Turn to remove the whole run from the trace, %d events left", len(left))
 	}
 }
 

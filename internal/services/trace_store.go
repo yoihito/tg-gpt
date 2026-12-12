@@ -65,7 +65,7 @@ type UserMsgBatchInput struct {
 
 // AppendUserMsgBatchTx appends a batch of user_msg trace events within tx, using the same
 // event shape BeginTurn uses for a single message. TurnDispatcher uses this to attach a
-// burst of coalesced messages atomically alongside PendingInputRepo's own tx-scoped writes,
+// burst of coalesced messages atomically alongside DialogEventRepo's own tx-scoped writes,
 // so there's one place that knows how a user_msg trace event is shaped, not two.
 func (t *TraceStore) AppendUserMsgBatchTx(
 	tx *sql.Tx,
@@ -88,13 +88,29 @@ func (t *TraceStore) AppendUserMsgBatchTx(
 	return t.trace.AppendBatchTx(tx, userID, dialogID, events)
 }
 
-// PopForRetry deletes the most recent user_msg event and everything after it in the
-// current dialog, returning the popped user message so it can be replayed.
+// PopForRetry removes the dialog's latest exchange (its user_msg and everything after
+// it) and returns the user message so it can be replayed. Returns
+// repositories.ErrNoUserMessage if the dialog has no user message.
 func (t *TraceStore) PopForRetry(userID, dialogID int64) (llm.Message, int64, error) {
 	e, err := t.trace.PopLatestExchange(userID, dialogID)
 	if err != nil {
 		return llm.Message{}, 0, err
 	}
+	return userMsgFromEvent(e)
+}
+
+// LatestUserMessage returns the dialog's most recent user message without removing it,
+// so /retry can check it can be retried before popping it.
+func (t *TraceStore) LatestUserMessage(userID, dialogID int64) (llm.Message, error) {
+	e, err := t.trace.LatestUserMsg(userID, dialogID)
+	if err != nil {
+		return llm.Message{}, err
+	}
+	msg, _, err := userMsgFromEvent(e)
+	return msg, err
+}
+
+func userMsgFromEvent(e models.TraceEvent) (llm.Message, int64, error) {
 	var p models.UserMsgPayload
 	if err := json.Unmarshal(e.Payload, &p); err != nil {
 		return llm.Message{}, 0, fmt.Errorf("parse user_msg payload: %w", err)
@@ -113,8 +129,8 @@ func (t *TraceStore) PopForRetry(userID, dialogID int64) (llm.Message, int64, er
 }
 
 // DiscardTurn deletes the turn mctx began (its user_msg and everything after it). Only
-// safe while the caller holds the dialog exclusively (see TurnDispatcher.TryRunExclusive)
-// — otherwise it could also delete another turn's events appended after this one began.
+// safe from inside the dialog's current unit of work (see TurnDispatcher) — otherwise
+// it could also delete another turn's events appended after this one began.
 func (t *TraceStore) DiscardTurn(mctx TurnContext) error {
 	if mctx.UserTraceID == 0 {
 		return nil
@@ -168,7 +184,7 @@ func (t *TraceStore) AppendToolResult(
 
 // IsFirstTurn reports whether the dialog's entire user_msg history consists of exactly
 // attachedCount messages — i.e. whether the batch just attached (TurnDispatcher attaches
-// before calling RunAttachedTurn) is the dialog's very first turn. Safe without extra
+// before calling RunQueuedTurn) is the dialog's very first turn. Safe without extra
 // locking: TurnDispatcher serializes all writes for a given (user, dialog) through its
 // own per-dialog goroutine, so nothing else can append more user_msg events for this
 // dialog between attach and this check.

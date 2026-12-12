@@ -3,6 +3,7 @@ package tgbot
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,27 +16,22 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/models"
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 	"vadimgribanov.com/tg-gpt/internal/services"
-	"vadimgribanov.com/tg-gpt/internal/telegram_utils"
 )
 
 func RegisterHandlers(
 	bot *tele.Bot,
 	rateLimiter *middleware.RateLimiter,
-	textService *services.TextService,
 	voiceService *services.VoiceService,
 	turnDispatcher *services.TurnDispatcher,
 	userRepo *repositories.UserRepo,
-	traceStore *services.TraceStore,
 	episodeStore *services.EpisodeStore,
 	llmClientProxy *services.LLMClientProxy,
 ) {
 	handler := NewBotHandler(
 		rateLimiter,
-		textService,
 		voiceService,
 		turnDispatcher,
 		userRepo,
-		traceStore,
 		episodeStore,
 		llmClientProxy,
 	)
@@ -65,33 +61,27 @@ func RegisterHandlers(
 type BotHandler struct {
 	photoAlbums    *photoAlbumCollector
 	rateLimiter    *middleware.RateLimiter
-	textService    *services.TextService
 	voiceService   *services.VoiceService
 	dispatcher     *services.TurnDispatcher
 	userRepo       *repositories.UserRepo
-	traceStore     *services.TraceStore
 	episodeStore   *services.EpisodeStore
 	llmClientProxy *services.LLMClientProxy
 }
 
 func NewBotHandler(
 	rateLimiter *middleware.RateLimiter,
-	textService *services.TextService,
 	voiceService *services.VoiceService,
 	turnDispatcher *services.TurnDispatcher,
 	userRepo *repositories.UserRepo,
-	traceStore *services.TraceStore,
 	episodeStore *services.EpisodeStore,
 	llmClientProxy *services.LLMClientProxy,
 ) *BotHandler {
 	return &BotHandler{
 		photoAlbums:    newPhotoAlbumCollector(time.Second),
 		rateLimiter:    rateLimiter,
-		textService:    textService,
 		voiceService:   voiceService,
 		dispatcher:     turnDispatcher,
 		userRepo:       userRepo,
-		traceStore:     traceStore,
 		episodeStore:   episodeStore,
 		llmClientProxy: llmClientProxy,
 	}
@@ -106,16 +96,12 @@ func (h *BotHandler) HandleText(c tele.Context) error {
 	if err != nil {
 		return err
 	}
-	userInput := c.Message().Text
-	streamer := telegram_utils.NewTelegramStreamer(c, c.Message())
-
 	err = h.dispatcher.Submit(
 		ctx,
 		user,
 		int64(c.Message().ThreadID),
 		int64(c.Message().ID),
-		llmUserMessage(userInput),
-		streamer,
+		llmUserMessage(c.Message().Text),
 	)
 	if err != nil {
 		slog.ErrorContext(ctx, "Error submitting text", "error", err)
@@ -150,15 +136,12 @@ func (h *BotHandler) HandleVoice(c tele.Context) error {
 		return err
 	}
 
-	streamer := telegram_utils.NewTelegramStreamer(c, c.Message())
-
 	return h.dispatcher.Submit(
 		ctx,
 		user,
 		int64(c.Message().ThreadID),
 		int64(c.Message().ID),
 		llmUserMessage(transcriptionText),
-		streamer,
 	)
 }
 
@@ -206,9 +189,8 @@ func (h *BotHandler) submitPhotos(ctx context.Context, user models.User, photos 
 	if err := c.Notify(tele.Typing); err != nil {
 		return err
 	}
-	streamer := telegram_utils.NewTelegramStreamer(c, c.Message())
 	return h.dispatcher.Submit(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID),
-		llmVisionMessage(strings.Join(captions, "\n\n"), imageURLs...), streamer)
+		llmVisionMessage(strings.Join(captions, "\n\n"), imageURLs...))
 }
 
 func (h *BotHandler) RetryLastMessage(c tele.Context) error {
@@ -218,26 +200,14 @@ func (h *BotHandler) RetryLastMessage(c tele.Context) error {
 		return err
 	}
 
+	// The dialog's actor pops the last exchange and re-runs it, replying to the original
+	// message.
 	user := c.Get("user").(models.User)
-	dialogID := int64(c.Message().ThreadID)
-	if h.dispatcher.IsActive(user.Id, dialogID) {
+	err := h.dispatcher.EnqueueRetry(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID))
+	if errors.Is(err, services.ErrDialogBusy) {
 		return c.Send("Cannot retry while a response is being generated. Use /cancel first.")
 	}
-	userMsg, tgMsgID, err := h.traceStore.PopForRetry(user.Id, dialogID)
-	if err != nil {
-		return c.Send("No messages found")
-	}
-
-	if len(userMsg.Parts) > 0 {
-		return c.Send("Cannot retry multi-content messages")
-	}
-
-	streamer := telegram_utils.NewTelegramStreamer(c, &tele.Message{
-		ID:       int(tgMsgID),
-		Chat:     c.Chat(),
-		ThreadID: c.Message().ThreadID,
-	})
-	return h.textService.RetryWithMessage(ctx, user, dialogID, tgMsgID, userMsg, streamer)
+	return err
 }
 
 func (h *BotHandler) ListModels(c tele.Context) error {

@@ -22,12 +22,25 @@ type TelegramStreamer struct {
 	delivery           *chatDelivery
 }
 
-func NewTelegramStreamer(c tele.Context, replyTo *tele.Message) *TelegramStreamer {
+// StreamerFactory builds streamers from stored identifiers, so queued work can be
+// answered without the tele.Context it arrived with — including after a restart.
+type StreamerFactory struct {
+	bot *tele.Bot
+}
+
+func NewStreamerFactory(bot *tele.Bot) *StreamerFactory {
+	return &StreamerFactory{bot: bot}
+}
+
+// ReplyTo returns a streamer that replies to message msgID in the given chat and
+// thread. Callers bind it to their work with SetContext.
+func (f *StreamerFactory) ReplyTo(chatID, threadID, msgID int64) *TelegramStreamer {
+	chat := &tele.Chat{ID: chatID}
 	return &TelegramStreamer{
-		bot:      c.Bot(),
-		ctx:      c.Get("requestContext").(context.Context),
-		delivery: deliveryFor(c.Bot(), replyTo.Chat.Recipient()),
-		replyTo:  replyTo,
+		bot:      f.bot,
+		ctx:      context.Background(),
+		delivery: deliveryFor(f.bot, chat.Recipient()),
+		replyTo:  &tele.Message{ID: int(msgID), Chat: chat, ThreadID: int(threadID)},
 	}
 }
 
@@ -118,6 +131,15 @@ func (t *TelegramStreamer) flush(wait bool) error {
 		t.prevLength = len(textToSend)
 	}
 	return nil
+}
+
+// Send sends one plain-text message through the chat's delivery limiter, which spaces
+// out sends to the same chat and waits out Telegram's flood timeouts.
+func Send(ctx context.Context, bot *tele.Bot, recipient tele.Recipient, threadID int, text string) (*tele.Message, error) {
+	msg, _, err := deliveryFor(bot, recipient.Recipient()).deliver(ctx, true, func() (*tele.Message, error) {
+		return bot.Send(recipient, text, &tele.SendOptions{ThreadID: threadID})
+	})
+	return msg, err
 }
 
 // SendChunked sends text to recipient as one or more Telegram messages, splitting at

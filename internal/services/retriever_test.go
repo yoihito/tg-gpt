@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -50,27 +51,76 @@ func TestRRFFuseOneSide(t *testing.T) {
 	}
 }
 
-func TestAppendTraceMessagesSkipsIncompleteToolCallGroup(t *testing.T) {
-	events := []models.TraceEvent{
-		traceEvent(t, models.EventTypeUserMsg, models.UserMsgPayload{Content: "search this"}),
-		traceEvent(t, models.EventTypeModelMsg, models.ModelMsgPayload{
-			Content: "",
-			ToolCalls: []llm.ToolCall{
-				{ID: "call_1", Name: "web_search", Arguments: `{"query":"x"}`},
-			},
-		}),
-		traceEvent(t, models.EventTypeUserMsg, models.UserMsgPayload{Content: "try again"}),
+func TestAppendTraceMessagesPairsEveryToolCallWithOneResult(t *testing.T) {
+	user := func(text string) models.TraceEvent {
+		return traceEvent(t, models.EventTypeUserMsg, models.UserMsgPayload{Content: text})
+	}
+	call := func(text string, ids ...string) models.TraceEvent {
+		var calls []llm.ToolCall
+		for _, id := range ids {
+			calls = append(calls, llm.ToolCall{ID: id, Name: "web_search", Arguments: `{}`})
+		}
+		return traceEvent(t, models.EventTypeModelMsg, models.ModelMsgPayload{Content: text, ToolCalls: calls})
+	}
+	result := func(id, out string) models.TraceEvent {
+		return traceEvent(t, models.EventTypeToolResult, models.ToolResultPayload{ToolCallID: id, Name: "web_search", Result: out})
 	}
 
-	got := appendTraceMessages(nil, events)
-	if len(got) != 2 {
-		t.Fatalf("expected incomplete tool-call group to be skipped, got %#v", got)
+	tests := []struct {
+		name   string
+		events []models.TraceEvent
+		want   []string // role:content (tool messages show their output)
+	}{
+		{
+			name:   "call with its result is unchanged",
+			events: []models.TraceEvent{user("q"), call("", "c1"), result("c1", "r1")},
+			want:   []string{"user:q", "assistant:", "tool:r1"},
+		},
+		{
+			name:   "call without a result gets a stand-in, assistant text kept",
+			events: []models.TraceEvent{user("q"), call("let me check", "c1"), user("hello?")},
+			want:   []string{"user:q", "assistant:let me check", "tool:" + missingToolResult, "user:hello?"},
+		},
+		{
+			name:   "unanswered call doesn't take a later call's result with the same ID",
+			events: []models.TraceEvent{call("", "call_0"), user("cancelled, try again"), call("", "call_0"), result("call_0", "second")},
+			want:   []string{"assistant:", "tool:" + missingToolResult, "user:cancelled, try again", "assistant:", "tool:second"},
+		},
+		{
+			name:   "two calls in one message, results in any order",
+			events: []models.TraceEvent{call("", "a", "b"), result("b", "rb"), result("a", "ra")},
+			want:   []string{"assistant:", "tool:ra", "tool:rb"},
+		},
+		{
+			name:   "result whose call was compacted away is dropped",
+			events: []models.TraceEvent{result("c0", "old"), user("q")},
+			want:   []string{"user:q"},
+		},
+		{
+			name:   "same call ID in two turns pairs each with its own result",
+			events: []models.TraceEvent{call("", "call_0"), result("call_0", "first"), user("again"), call("", "call_0"), result("call_0", "second")},
+			want:   []string{"assistant:", "tool:first", "user:again", "assistant:", "tool:second"},
+		},
+		{
+			name:   "result outside its call's block is dropped",
+			events: []models.TraceEvent{call("", "c1"), user("later"), result("c1", "late")},
+			want:   []string{"assistant:", "tool:" + missingToolResult, "user:later"},
+		},
 	}
-	if got[0].Role != llm.RoleUser || got[0].Content != "search this" {
-		t.Fatalf("unexpected first message: %#v", got[0])
-	}
-	if got[1].Role != llm.RoleUser || got[1].Content != "try again" {
-		t.Fatalf("unexpected second message: %#v", got[1])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, m := range appendTraceMessages(nil, tt.events) {
+				if m.Role == llm.RoleTool {
+					got = append(got, "tool:"+m.ToolResult.Output)
+					continue
+				}
+				got = append(got, string(m.Role)+":"+m.Content)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) {
+				t.Fatalf("got %q\nwant %q", got, tt.want)
+			}
+		})
 	}
 }
 

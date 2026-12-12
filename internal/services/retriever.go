@@ -325,58 +325,59 @@ func (r *Retriever) AppendRetrievalContext(history []llm.Message, retrieved Retr
 	return append(history, llm.Message{Role: llm.RoleSystem, Content: sys.String()})
 }
 
+// missingToolResult stands in for a tool call whose result was never recorded (the turn
+// was cancelled, a send failed, or the process restarted mid-tool): providers reject a
+// tool call without a result, and dropping the call would hide that the model tried it.
+const missingToolResult = "[No result recorded for this tool call.]"
+
+// appendTraceMessages replays trace events as model messages. A tool call's result is
+// written right after the message that made it, so each assistant message is paired
+// with the block of tool results that directly follows it, by call ID; a call without
+// a result in that block gets missingToolResult. Matching only within the block keeps a
+// cancelled call from taking a later call's result when model-generated IDs repeat.
+// Results outside such a block (their call compacted away) are dropped.
 func appendTraceMessages(messages []llm.Message, events []models.TraceEvent) []llm.Message {
 	for i := 0; i < len(events); {
 		msg, ok := traceEventToMessage(events[i])
-		if !ok {
-			i++
+		i++
+		if !ok || msg.Role == llm.RoleTool {
 			continue
 		}
-
-		if msg.Role == llm.RoleTool {
-			i++
-			continue
-		}
-
+		messages = append(messages, msg)
 		if msg.Role != llm.RoleAssistant || len(msg.ToolCalls) == 0 {
-			messages = append(messages, msg)
-			i++
 			continue
 		}
 
-		required := make(map[string]struct{}, len(msg.ToolCalls))
-		for _, call := range msg.ToolCalls {
-			required[call.ID] = struct{}{}
-		}
-
-		group := []llm.Message{msg}
-		j := i + 1
-		for ; j < len(events); j++ {
-			next, ok := traceEventToMessage(events[j])
+		var results []llm.Message
+		for ; i < len(events); i++ {
+			next, ok := traceEventToMessage(events[i])
 			if !ok {
 				continue
 			}
 			if next.Role != llm.RoleTool {
 				break
 			}
-			group = append(group, next)
-			if next.ToolResult != nil {
-				delete(required, next.ToolResult.CallID)
-			}
-			if len(required) == 0 {
-				j++
-				break
-			}
+			results = append(results, next)
 		}
-
-		if len(required) == 0 {
-			messages = append(messages, group...)
-		} else {
-			slog.Warn("Skipping incomplete tool-call trace group", "missing_tool_results", len(required))
+		for _, call := range msg.ToolCalls {
+			messages = append(messages, takeToolResult(&results, call))
 		}
-		i = j
 	}
 	return messages
+}
+
+// takeToolResult removes and returns the result for call from results, or a stand-in.
+func takeToolResult(results *[]llm.Message, call llm.ToolCall) llm.Message {
+	for j, r := range *results {
+		if r.ToolResult != nil && r.ToolResult.CallID == call.ID {
+			*results = append((*results)[:j], (*results)[j+1:]...)
+			return r
+		}
+	}
+	return llm.Message{
+		Role:       llm.RoleTool,
+		ToolResult: &llm.ToolResult{CallID: call.ID, Name: call.Name, Output: missingToolResult},
+	}
 }
 
 func traceEventToMessage(e models.TraceEvent) (llm.Message, bool) {

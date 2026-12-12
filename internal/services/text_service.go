@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"vadimgribanov.com/tg-gpt/internal/llm"
 	"vadimgribanov.com/tg-gpt/internal/models"
+	"vadimgribanov.com/tg-gpt/internal/repositories"
 	"vadimgribanov.com/tg-gpt/internal/telegram_utils"
 )
 
@@ -30,6 +32,15 @@ type TextServiceDeps struct {
 	ReminderTools       *ReminderTools
 	WebSearchService    *WebSearchService
 	DefaultModel        string
+	// Replies builds the streamer each queued turn answers through. Nil means turns
+	// run without sending anything to Telegram (tests).
+	Replies ReplyStreams
+}
+
+// ReplyStreams builds a streamer that replies to a stored Telegram message — satisfied
+// by *telegram_utils.StreamerFactory.
+type ReplyStreams interface {
+	ReplyTo(chatID, threadID, msgID int64) *telegram_utils.TelegramStreamer
 }
 
 func NewTextService(deps TextServiceDeps) *TextService {
@@ -43,6 +54,7 @@ func NewTextService(deps TextServiceDeps) *TextService {
 		webSearchService: deps.WebSearchService,
 		defaultModel:     deps.DefaultModel,
 		compactor:        deps.Compactor,
+		replies:          deps.Replies,
 	}
 
 	// Two Runners sharing the same client, differing only in which plugins are
@@ -94,6 +106,7 @@ type TextService struct {
 	scheduledActionRunner *Runner
 	defaultAgent          Definition
 	scheduledActionAgent  Definition
+	replies               ReplyStreams
 }
 
 type LLMClient interface {
@@ -160,9 +173,9 @@ func (h *TextService) RetryWithMessage(
 // notifyResultKey carries a per-call result sink for the notify_user tool through
 // context. A context value (rather than a field somewhere shared) is needed because
 // h.scheduledActionAgent's ToolSet/handler closures are built once in NewTextService and
-// reused across every concurrent reminder worker (reminderWorkers = 4 in
-// reminder_scheduler.go) — a shared mutable field would race across concurrent
-// RunScheduledAction calls, where a fresh context value per call can't.
+// shared by every dialog's actor — a shared mutable field would race across scheduled
+// actions running concurrently in different dialogs, where a fresh context value per
+// call can't.
 type notifyResultKey struct{}
 
 type notifyResult struct {
@@ -175,8 +188,10 @@ type notifyResult struct {
 // the agent decided there was anything worth telling the user — see notify_user in
 // buildScheduledActionToolSet. A failed run discards whatever it already wrote to the
 // trace (e.g. a notify_user call before a later iteration failed), so the retry starts
-// from the same history instead of mistaking an undelivered message for a reported one.
-// The caller must hold the dialog exclusively (ReminderScheduler does, via DialogGate).
+// from the same history instead of mistaking an undelivered message for a reported one;
+// a successful run returns its Turn so the caller can discard it if delivery fails.
+// It must run as the dialog's current unit of work (TurnDispatcher's actor runs reminder
+// events one at a time), so a discard can't delete another turn's events.
 func (h *TextService) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error) {
 	prompt := reminder.ActionPrompt
 	if prompt == "" {
@@ -200,14 +215,13 @@ func (h *TextService) RunScheduledAction(ctx context.Context, user models.User, 
 	sink := &notifyResult{}
 	ctx = context.WithValue(ctx, notifyResultKey{}, sink)
 	_, mctx, err := h.runSingleInputTurn(ctx, user, reminder.DialogID, 0, msg, nil, h.scheduledActionAgent, h.scheduledActionRunner)
-	discard := func() error { return h.trace.DiscardTurn(mctx) }
 	if err != nil {
-		if derr := discard(); derr != nil {
+		if derr := h.trace.DiscardTurn(mctx); derr != nil {
 			slog.ErrorContext(ctx, "Failed to discard failed scheduled run from trace", "error", derr, "reminder_id", reminder.ID)
 		}
 		return ScheduledActionResult{}, err
 	}
-	return ScheduledActionResult{Notified: sink.notified, Message: sink.message, Discard: discard}, nil
+	return ScheduledActionResult{Notified: sink.notified, Message: sink.message, Turn: mctx}, nil
 }
 
 func extractQueryText(msg llm.Message) string {
@@ -302,24 +316,109 @@ func (h *TextService) registerWebSearchTools(ts *ToolSet) {
 	})
 }
 
-func (h *TextService) RunAttachedTurn(
+const failedAnswerNotice = "Failed to answer the message"
+
+// RunQueuedTurn answers a batch of queued chat messages (already written to the trace)
+// as one turn, replying to the latest message of the batch. drainNewInputs folds in
+// messages that arrive while the turn runs. On failure the user gets a notice, unless
+// the turn was cancelled.
+func (h *TextService) RunQueuedTurn(
+	ctx context.Context,
+	user models.User,
+	mctx TurnContext,
+	inputs []UserInput,
+	drainNewInputs func(context.Context) ([]UserInput, error),
+) error {
+	streamer := h.replyStream(user, mctx.DialogID, inputs[len(inputs)-1].TgMessageID)
+	err := h.runQueuedTurn(ctx, user, mctx, inputs, streamer, drainNewInputs)
+	if err != nil {
+		h.noticeFailure(ctx, streamer)
+	}
+	return err
+}
+
+func (h *TextService) runQueuedTurn(
 	ctx context.Context,
 	user models.User,
 	mctx TurnContext,
 	inputs []UserInput,
 	streamer *telegram_utils.TelegramStreamer,
 	drainNewInputs func(context.Context) ([]UserInput, error),
-) (string, error) {
+) error {
+	user, err := h.touchUser(user)
+	if err != nil {
+		return err
+	}
 	modelToUse, err := h.resolveModel(ctx, user)
 	if err != nil {
-		return "", err
+		return err
 	}
 	def := h.defaultAgent
 	def.Model = modelToUse
-	return h.runTurn(ctx, h.runner, def, user, mctx, inputs, streamer, drainNewInputs)
+	_, err = h.runTurn(ctx, h.runner, def, user, mctx, inputs, streamer, drainNewInputs)
+	return err
 }
 
-func (h *TextService) PrepareUserForInput(ctx context.Context, user models.User) (models.User, error) {
+// Retry replaces the dialog's last exchange with a fresh answer to the same message,
+// replying to that message. Notices (nothing to retry, unsupported message) reply to
+// the /retry command itself.
+func (h *TextService) Retry(ctx context.Context, user models.User, dialogID, commandMsgID int64) error {
+	notices := h.replyStream(user, dialogID, commandMsgID)
+	// Checked before popping: a refused retry must leave the exchange in place. Retry
+	// runs as the dialog's unit of work, so nothing changes the trace in between.
+	latest, err := h.trace.LatestUserMessage(user.Id, dialogID)
+	switch {
+	case errors.Is(err, repositories.ErrNoUserMessage):
+		h.notice(ctx, notices, "No messages found")
+		return nil
+	case err != nil:
+		h.noticeFailure(ctx, notices)
+		return err
+	case len(latest.Parts) > 0:
+		h.notice(ctx, notices, "Cannot retry multi-content messages")
+		return nil
+	}
+	userMsg, tgMsgID, err := h.trace.PopForRetry(user.Id, dialogID)
+	if err != nil {
+		h.noticeFailure(ctx, notices)
+		return err
+	}
+	reply := h.replyStream(user, dialogID, tgMsgID)
+	if err := h.RetryWithMessage(ctx, user, dialogID, tgMsgID, userMsg, reply); err != nil {
+		h.noticeFailure(ctx, reply)
+		return err
+	}
+	return nil
+}
+
+func (h *TextService) replyStream(user models.User, dialogID, msgID int64) *telegram_utils.TelegramStreamer {
+	if h.replies == nil {
+		return nil
+	}
+	return h.replies.ReplyTo(user.ChatId, dialogID, msgID)
+}
+
+// noticeFailure tells the user a turn failed, unless it was cancelled (/cancel,
+// /retry or shutdown), which needs no notice.
+func (h *TextService) noticeFailure(ctx context.Context, streamer *telegram_utils.TelegramStreamer) {
+	if ctx.Err() != nil {
+		return
+	}
+	h.notice(ctx, streamer, failedAnswerNotice)
+}
+
+func (h *TextService) notice(ctx context.Context, streamer *telegram_utils.TelegramStreamer, text string) {
+	if streamer == nil {
+		return
+	}
+	streamer.SetContext(ctx)
+	if err := streamer.SendStatus(text); err != nil {
+		slog.ErrorContext(ctx, "Failed to send notice", "error", err, "notice", text)
+	}
+}
+
+// touchUser records the user's latest interaction.
+func (h *TextService) touchUser(user models.User) (models.User, error) {
 	now := time.Now().Unix()
 	user.LastInteraction = now
 	if err := h.usersRepo.Touch(user.Id, now); err != nil {
@@ -363,7 +462,7 @@ func (h *TextService) runSingleInputTurn(
 		"dialog_id", dialogID,
 		"current_model", user.CurrentModel,
 	)
-	user, err := h.PrepareUserForInput(ctx, user)
+	user, err := h.touchUser(user)
 	if err != nil {
 		return "", TurnContext{}, err
 	}
@@ -476,18 +575,21 @@ func appendMissingCurrentInputs(history []llm.Message, recent []models.TraceEven
 	return history
 }
 
-func midTurnSystemMessage(msg llm.Message) llm.Message {
-	text := extractQueryText(msg)
-	if text == "" {
-		text = "[non-text user input]"
+// midTurnNote marks a user message that arrived while the agent was working, so the
+// model treats it as steering for the task in progress rather than a fresh request.
+const midTurnNote = "[Sent while you were working. It may add to, change or cancel what you were doing.]\n"
+
+// midTurnUserMessage is the user message as sent (images included), marked with
+// midTurnNote. It goes in with the user role, after the latest tool results, the way
+// coding agents inject steering messages.
+func midTurnUserMessage(msg llm.Message) llm.Message {
+	out := llm.Message{Role: llm.RoleUser}
+	if len(msg.Parts) > 0 {
+		out.Parts = append([]llm.ContentPart{{Type: llm.ContentPartText, Text: midTurnNote}}, msg.Parts...)
+		return out
 	}
-	return llm.Message{
-		Role: llm.RoleSystem,
-		Content: fmt.Sprintf(
-			"The user sent this additional message while you were working:\n%s\n\nTreat it as additional input for the current answer, not as a replacement for earlier user requests or tool results.",
-			text,
-		),
-	}
+	out.Content = midTurnNote + msg.Content
+	return out
 }
 
 func joinUserInputText(inputs []UserInput) string {

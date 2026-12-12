@@ -4,8 +4,10 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +20,7 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/middleware"
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 	"vadimgribanov.com/tg-gpt/internal/services"
+	"vadimgribanov.com/tg-gpt/internal/telegram_utils"
 	"vadimgribanov.com/tg-gpt/pkg/logging"
 )
 
@@ -61,7 +64,7 @@ func main() {
 	factRepo := repositories.NewFactRepo(db)
 	episodeRepo := repositories.NewEpisodeRepo(db)
 	reminderRepo := repositories.NewReminderRepo(db)
-	pendingInputRepo := repositories.NewPendingInputRepo(db)
+	dialogEventRepo := repositories.NewDialogEventRepo(db)
 
 	allowedUserIDsStr := os.Getenv("ALLOWED_USER_ID")
 	allowedUserIDs := make([]int64, 0)
@@ -131,7 +134,6 @@ func main() {
 	topicNamingPlugin := services.NewTopicNamingPlugin(traceStore, topicNamer, b)
 
 	reminderTools := services.NewReminderTools(reminderRepo, prefRepo)
-	reminderScheduler := services.NewReminderScheduler(reminderRepo, userRepo, prefRepo, traceStore, b)
 	webSearchService := services.NewWebSearchService(os.Getenv("TAVILY_API_KEY"))
 	textService := services.NewTextService(services.TextServiceDeps{
 		Client:              llmClientProxy,
@@ -146,20 +148,18 @@ func main() {
 		ReminderTools:       reminderTools,
 		WebSearchService:    webSearchService,
 		DefaultModel:        appConfig.DefaultModel.ModelId,
+		Replies:             telegram_utils.NewStreamerFactory(b),
 	})
-	reminderScheduler.SetScheduledActionRunner(textService)
 	voiceService := &services.VoiceService{
 		Client: llmClientProxy.OpenaiClient,
 	}
-	turnDispatcher := services.NewTurnDispatcher(db, pendingInputRepo, traceStore, textService)
-	reminderScheduler.SetDialogGate(turnDispatcher)
+	reminderFirer := services.NewReminderFirer(reminderRepo, userRepo, prefRepo, traceStore, b, textService)
+	turnDispatcher := services.NewTurnDispatcher(db, dialogEventRepo, traceStore, textService, reminderFirer, userRepo)
+	reminderScheduler := services.NewReminderScheduler(reminderRepo, userRepo, turnDispatcher)
 
 	b.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
 		return func(c tele.Context) error {
-			newCtx := context.WithValue(ctx, "tg_user_id", c.Sender().ID)
-			requestID := uuid.New().String()
-			newCtx = context.WithValue(newCtx, "request_id", requestID)
-			c.Set("requestContext", newCtx)
+			c.Set("requestContext", logging.WithRequest(ctx, uuid.New().String(), c.Sender().ID))
 			return next(c)
 		}
 	})
@@ -180,17 +180,31 @@ func main() {
 	tgbot.RegisterHandlers(
 		b,
 		&rateLimiter,
-		textService,
 		voiceService,
 		turnDispatcher,
 		userRepo,
-		traceStore,
 		episodeStore,
 		llmClientProxy,
 	)
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// SIGINT/SIGTERM stops the bot's poller, which returns b.Start() below and runs the
+	// deferred shutdown: scheduler first, then the dispatcher, then the database.
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Started before the scheduler, stopped after it (defers run in reverse), so the
+	// scheduler never queues reminders on a stopped dispatcher.
+	if err := turnDispatcher.Start(ctx); err != nil {
+		slog.ErrorContext(ctx, "Error starting turn dispatcher", "error", err)
+		return
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := turnDispatcher.Stop(stopCtx); err != nil {
+			slog.ErrorContext(ctx, "Error stopping turn dispatcher", "error", err)
+		}
+	}()
 
 	if err := reminderScheduler.StartScheduler(ctx); err != nil {
 		slog.ErrorContext(ctx, "Error starting reminder scheduler", "error", err)
@@ -202,6 +216,15 @@ func main() {
 		}
 	}()
 
+	go func() {
+		<-ctx.Done()
+		slog.Info("Shutting down")
+		b.Stop()
+	}()
+
 	slog.InfoContext(ctx, "Listening...")
 	b.Start()
 }
+
+// shutdownTimeout bounds how long shutdown waits for in-flight dialog work to stop.
+const shutdownTimeout = 30 * time.Second

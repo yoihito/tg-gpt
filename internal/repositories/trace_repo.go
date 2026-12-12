@@ -3,6 +3,7 @@ package repositories
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"vadimgribanov.com/tg-gpt/internal/database"
@@ -233,8 +234,11 @@ func (r *TraceRepo) AdvanceCompaction(userID, dialogID, expectedWindowStart, new
 	return n > 0, nil
 }
 
-// PopLatestExchange removes and returns the most recent user_msg event and any subsequent
-// events for that user (used by /retry). Returns the user_msg payload so the caller can replay it.
+// ErrNoUserMessage means the dialog has no user message to retry.
+var ErrNoUserMessage = errors.New("no user message to retry")
+
+// PopLatestExchange removes and returns the most recent user_msg event and every later
+// event of the dialog (used by /retry).
 func (r *TraceRepo) PopLatestExchange(userID, dialogID int64) (models.TraceEvent, error) {
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -242,34 +246,9 @@ func (r *TraceRepo) PopLatestExchange(userID, dialogID int64) (models.TraceEvent
 	}
 	defer tx.Rollback()
 
-	var userMsg models.TraceEvent
-	var tgMsgID sql.NullInt64
-	var model sql.NullString
-	var payload string
-	err = tx.QueryRow(
-		`SELECT id, user_id, dialog_id, turn_index, event_type, payload, tg_message_id, model, created_at
-		 FROM trace_events
-		 WHERE user_id = ? AND dialog_id = ? AND event_type = ?
-		 ORDER BY turn_index DESC
-		 LIMIT 1`,
-		userID, dialogID, models.EventTypeUserMsg,
-	).Scan(
-		&userMsg.ID, &userMsg.UserID, &userMsg.DialogID, &userMsg.TurnIndex,
-		&userMsg.EventType, &payload, &tgMsgID, &model, &userMsg.CreatedAt,
-	)
+	userMsg, err := latestUserMsg(tx, userID, dialogID)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return models.TraceEvent{}, fmt.Errorf("no user message to retry")
-		}
-		return models.TraceEvent{}, fmt.Errorf("find latest user_msg: %w", err)
-	}
-	userMsg.Payload = json.RawMessage(payload)
-	if tgMsgID.Valid {
-		v := tgMsgID.Int64
-		userMsg.TgMessageID = &v
-	}
-	if model.Valid {
-		userMsg.Model = model.String
+		return models.TraceEvent{}, err
 	}
 
 	_, err = tx.Exec(
@@ -283,6 +262,48 @@ func (r *TraceRepo) PopLatestExchange(userID, dialogID int64) (models.TraceEvent
 
 	if err := tx.Commit(); err != nil {
 		return models.TraceEvent{}, err
+	}
+	return userMsg, nil
+}
+
+// LatestUserMsg returns the dialog's most recent user_msg event without removing it.
+func (r *TraceRepo) LatestUserMsg(userID, dialogID int64) (models.TraceEvent, error) {
+	return latestUserMsg(r.db, userID, dialogID)
+}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func latestUserMsg(q rowQuerier, userID, dialogID int64) (models.TraceEvent, error) {
+	var userMsg models.TraceEvent
+	var tgMsgID sql.NullInt64
+	var model sql.NullString
+	var payload string
+	err := q.QueryRow(
+		`SELECT id, user_id, dialog_id, turn_index, event_type, payload, tg_message_id, model, created_at
+		 FROM trace_events
+		 WHERE user_id = ? AND dialog_id = ? AND event_type = ?
+		 ORDER BY turn_index DESC
+		 LIMIT 1`,
+		userID, dialogID, models.EventTypeUserMsg,
+	).Scan(
+		&userMsg.ID, &userMsg.UserID, &userMsg.DialogID, &userMsg.TurnIndex,
+		&userMsg.EventType, &payload, &tgMsgID, &model, &userMsg.CreatedAt,
+	)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return models.TraceEvent{}, ErrNoUserMessage
+		}
+		return models.TraceEvent{}, fmt.Errorf("find latest user_msg: %w", err)
+	}
+	userMsg.Payload = json.RawMessage(payload)
+	if tgMsgID.Valid {
+		v := tgMsgID.Int64
+		userMsg.TgMessageID = &v
+	}
+	if model.Valid {
+		userMsg.Model = model.String
 	}
 	return userMsg, nil
 }

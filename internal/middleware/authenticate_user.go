@@ -9,6 +9,7 @@ import (
 	tele "gopkg.in/telebot.v3"
 	"vadimgribanov.com/tg-gpt/internal/config"
 	"vadimgribanov.com/tg-gpt/internal/models"
+	"vadimgribanov.com/tg-gpt/pkg/logging"
 )
 
 type UserRepo interface {
@@ -54,7 +55,7 @@ func (u *UserAuthenticator) Middleware() tele.MiddlewareFunc {
 			slog.DebugContext(ctx, "User authenticated", "user", user)
 			if user.Active {
 				c.Set("user", user)
-				ctx = context.WithValue(ctx, "user_id", user.Id)
+				ctx = logging.WithUser(ctx, user.Id)
 				c.Set("requestContext", ctx)
 				return next(c)
 			}

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"vadimgribanov.com/tg-gpt/internal/llm"
@@ -176,5 +177,119 @@ func TestRunnerEmitsCapMessageAsNotice(t *testing.T) {
 	}
 	if stream.Result().Response != capMessage {
 		t.Fatalf("result response: got %q", stream.Result().Response)
+	}
+}
+
+// drainOnce returns msgs from the first drain and nothing afterwards.
+func drainOnce(msgs ...llm.Message) func(context.Context) ([]UserInput, error) {
+	var mu sync.Mutex
+	done := false
+	return func(context.Context) ([]UserInput, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return nil, nil
+		}
+		done = true
+		inputs := make([]UserInput, len(msgs))
+		for i, m := range msgs {
+			inputs[i] = UserInput{Message: m}
+		}
+		return inputs, nil
+	}
+}
+
+// runWithOneToolCall runs a turn whose first model call makes one tool call, so the
+// runner drains new messages once before its second call.
+func runWithOneToolCall(t *testing.T, drain func(context.Context) ([]UserInput, error)) *fakeLLMClient {
+	t.Helper()
+	client := &fakeLLMClient{
+		models: map[string]struct{}{"model": {}},
+		streams: [][]llm.StreamEvent{
+			{{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "noop", Arguments: "{}"}}}},
+			{{TextDelta: "done"}},
+		},
+	}
+	tools := NewToolSet()
+	tools.Register(llm.Tool{Name: "noop", Description: "does nothing"}, func(ctx context.Context, mctx TurnContext, user models.User, call llm.ToolCall) (string, error) {
+		return "ok", nil
+	})
+	def := Definition{
+		Model:             "model",
+		BuildSystemPrompt: func(ctx context.Context) (string, error) { return "system", nil },
+		Tools:             tools,
+	}
+	stream, err := NewRunner(client).Run(context.Background(), def, models.User{Id: 1}, TurnContext{UserID: 1, DialogID: 1}, []UserInput{
+		{Message: llm.Message{Role: llm.RoleUser, Content: "hello"}},
+	}, RunOptions{DrainInputs: drain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stream.Next() {
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestRunnerInjectsAMidTurnMessageAsAMarkedUserMessageAfterToolResults(t *testing.T) {
+	client := runWithOneToolCall(t, drainOnce(llm.Message{Role: llm.RoleUser, Content: "use the other file"}))
+
+	requests := client.requestsSnapshot()
+	if len(requests) != 2 {
+		t.Fatalf("expected two model calls, got %d", len(requests))
+	}
+	msgs := requests[1].Messages
+	toolResult, steer := msgs[len(msgs)-2], msgs[len(msgs)-1]
+	if toolResult.Role != llm.RoleTool {
+		t.Fatalf("expected the tool result before the steering message, got %#v", toolResult)
+	}
+	if steer.Role != llm.RoleUser || steer.Content != midTurnNote+"use the other file" {
+		t.Fatalf("expected a marked user message, got %#v", steer)
+	}
+}
+
+func TestRunnerInjectsImagesFromAMidTurnMessage(t *testing.T) {
+	photo := llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: llm.ContentPartImageURL, ImageURL: "data:image/jpeg;base64,AA=="}}}
+	client := runWithOneToolCall(t, drainOnce(photo))
+
+	requests := client.requestsSnapshot()
+	msgs := requests[len(requests)-1].Messages
+	parts := msgs[len(msgs)-1].Parts
+	if len(parts) != 2 || parts[0].Text != midTurnNote || parts[1].Type != llm.ContentPartImageURL {
+		t.Fatalf("expected the note followed by the image, got %#v", parts)
+	}
+}
+
+func TestRunnerLeavesMessagesFromTheFinalAnswerQueued(t *testing.T) {
+	client := &fakeLLMClient{
+		models:  map[string]struct{}{"model": {}},
+		streams: [][]llm.StreamEvent{{{TextDelta: "answer"}}},
+	}
+	drained := false
+	def := Definition{
+		Model:             "model",
+		BuildSystemPrompt: func(ctx context.Context) (string, error) { return "system", nil },
+		Tools:             NewToolSet(),
+	}
+	stream, err := NewRunner(client).Run(context.Background(), def, models.User{Id: 1}, TurnContext{UserID: 1, DialogID: 1}, []UserInput{
+		{Message: llm.Message{Role: llm.RoleUser, Content: "hello"}},
+	}, RunOptions{DrainInputs: func(context.Context) ([]UserInput, error) {
+		drained = true
+		return nil, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stream.Next() {
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatal(err)
+	}
+	// A message sent during the final answer becomes the dialog's next turn, with its
+	// own iteration budget and reply target.
+	if drained {
+		t.Fatal("expected no drain after the final answer")
 	}
 }

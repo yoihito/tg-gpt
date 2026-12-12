@@ -175,10 +175,11 @@ func (s *runStreamImpl) Next() bool {
 				}); err != nil {
 					return s.fail(err)
 				}
+			}
 
-				if !caps.Vision && historyHasImage(s.rc.History) {
-					return s.abortIteration(visionUnsupportedMessage)
-				}
+			// Checked every iteration: a message drained mid-turn can bring an image.
+			if !caps.Vision && historyHasImage(s.rc.History) {
+				return s.abortIteration(visionUnsupportedMessage)
 			}
 
 			if s.iteration > s.maxIter {
@@ -287,15 +288,8 @@ func (s *runStreamImpl) Next() bool {
 			continue
 
 		case phaseDrainInputs:
-			if s.opts.DrainInputs != nil {
-				newInputs, err := s.opts.DrainInputs(s.ctx)
-				if err != nil {
-					return s.fail(err)
-				}
-				for _, input := range newInputs {
-					s.rc.Inputs = append(s.rc.Inputs, input)
-					s.rc.History = append(s.rc.History, midTurnSystemMessage(input.Message))
-				}
+			if err := s.drainInputs(); err != nil {
+				return s.fail(err)
 			}
 			s.phase = phaseStartIteration
 			continue
@@ -359,6 +353,24 @@ func (s *runStreamImpl) finalizeIteration(content string, toolCalls []llm.ToolCa
 		msg.ToolCalls = toolCalls
 	}
 	s.rc.History = append(s.rc.History, msg)
+	return nil
+}
+
+// drainInputs appends messages the user sent while the turn was running, between tool
+// results and the next model call. Messages that arrive during the final answer stay
+// queued and become the dialog's next turn.
+func (s *runStreamImpl) drainInputs() error {
+	if s.opts.DrainInputs == nil {
+		return nil
+	}
+	newInputs, err := s.opts.DrainInputs(s.ctx)
+	if err != nil {
+		return err
+	}
+	for _, input := range newInputs {
+		s.rc.Inputs = append(s.rc.Inputs, input)
+		s.rc.History = append(s.rc.History, midTurnUserMessage(input.Message))
+	}
 	return nil
 }
 
