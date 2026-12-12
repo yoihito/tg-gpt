@@ -186,7 +186,7 @@ func (h *turnDispatcherHarness) submit(t *testing.T, tgMsgID int64, text string)
 func (h *turnDispatcherHarness) enqueueReminder(t *testing.T, id int64, remindAt time.Time) {
 	t.Helper()
 	ev := reminderEvent(models.Reminder{ID: id, UserID: h.user.Id, DialogID: testDialogID, RemindAt: remindAt})
-	if err := h.dispatcher.Enqueue(context.Background(), h.user, ev); err != nil {
+	if err := h.dispatcher.Enqueue(context.Background(), ev); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -519,19 +519,106 @@ func TestTurnDispatcherCancelWhileTakingAUnitDropsItAndMarksIt(t *testing.T) {
 	key := conversationKey{userID: h.user.Id, dialogID: testDialogID}
 	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "taken"}, TgMessageID: 1})
 
-	// The actor took the unit out of the queue (past /cancel's discard) and /cancel
-	// arrived before it started.
+	// The worker created the unit's context and took the batch out of the queue; /cancel
+	// arrives before the unit starts, after its discard can no longer reach the batch.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	s := &dialogState{cancel: cancel}
+	h.dispatcher.mu.Lock()
+	h.dispatcher.active[key] = s
+	h.dispatcher.mu.Unlock()
 	work, err := h.dispatcher.next(context.Background(), key)
 	if err != nil || work == nil {
 		t.Fatalf("expected a unit, got %v %v", work, err)
 	}
-	a := &activeConversation{user: h.user, cancelled: true}
-	h.dispatcher.handle(key, a, work)
+	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+		t.Fatal(err)
+	}
+	h.dispatcher.handle(ctx, key, s, h.user, work)
 
 	if got := h.chat.batches(); len(got) != 0 {
 		t.Fatalf("expected the cancelled unit not to run, got %v", got)
 	}
 	assertInterruptedTurn(t, h.traceEvents(t), "taken")
+}
+
+func TestTurnDispatcherCancelWhileTakingAReminderStillRunsIt(t *testing.T) {
+	h := newTurnDispatcherHarness(t)
+	key := conversationKey{userID: h.user.Id, dialogID: testDialogID}
+	h.insert(t, reminderEvent(models.Reminder{ID: 5, RemindAt: time.Unix(100, 0)}))
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	s := &dialogState{cancel: cancel}
+	work, err := h.dispatcher.next(context.Background(), key)
+	if err != nil || work == nil {
+		t.Fatalf("expected a unit, got %v %v", work, err)
+	}
+	cancel(errUserCancelled)
+	h.dispatcher.handle(ctx, key, s, h.user, work)
+
+	if ev := h.reminders.handled(); len(ev) != 1 {
+		t.Fatalf("expected the reminder to run despite /cancel, got %#v", ev)
+	}
+}
+
+func TestTurnDispatcherEnqueueDuringStopIsSafe(t *testing.T) {
+	h := newTurnDispatcherHarness(t)
+	// Updates keep arriving while the process shuts down: starting a worker must never
+	// race Stop's wait (wg.Add during wg.Wait), and late events stay queued.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 50; i++ {
+			h.submit(t, int64(i), fmt.Sprint(i))
+		}
+	}()
+	if err := h.dispatcher.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	answered := 0
+	for _, b := range h.chat.batches() {
+		answered += len(b)
+	}
+	if answered+h.pendingCount(t) != 50 {
+		t.Fatalf("expected every message answered or kept queued, got %d answered and %d pending", answered, h.pendingCount(t))
+	}
+}
+
+func TestTurnDispatcherCancelAfterTheAnswerWasSavedDoesNotMarkItInterrupted(t *testing.T) {
+	h := newTurnDispatcherHarness(t)
+	saved := make(chan struct{})
+	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
+		// The final answer is saved; /cancel arrives while it is still being delivered.
+		mctx := TurnContext{UserID: h.user.Id, DialogID: testDialogID, UserTraceID: inputs[0].TraceID}
+		if _, err := NewTraceStore(h.traceRepo).AppendModelMsg(mctx, "the full answer", nil, "m", 0); err != nil {
+			return err
+		}
+		close(saved)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	h.submit(t, 1, "question")
+	<-saved
+	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+		t.Fatal(err)
+	}
+	h.waitIdle(t)
+
+	events := h.traceEvents(t)
+	if len(events) != 2 {
+		t.Fatalf("expected the question and its answer only, got %d events", len(events))
+	}
+	var answer models.ModelMsgPayload
+	if err := json.Unmarshal(events[1].Payload, &answer); err != nil {
+		t.Fatal(err)
+	}
+	if answer.Content != "the full answer" {
+		t.Fatalf("expected no interruption note after a saved answer, got %q", answer.Content)
+	}
 }
 
 func TestTurnDispatcherCancelLeavesARunningReminderAlone(t *testing.T) {

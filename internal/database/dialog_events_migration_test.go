@@ -99,3 +99,59 @@ func TestMigratePendingUserInputsToDialogEvents(t *testing.T) {
 		t.Fatalf("expected a re-delivered migrated message to be ignored, got %d rows", count)
 	}
 }
+
+// TestMigrationSurvivesARollbackAndRedeploy covers rolling back to a build that
+// recreates pending_user_inputs, then deploying the new build again: the old table can
+// then hold a message dialog_events already has, and startup must not fail on it.
+func TestMigrationSurvivesARollbackAndRedeploy(t *testing.T) {
+	db, err := NewDB(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, stmt := range []string{
+		`INSERT INTO users (id, first_name, chat_id, last_interaction, current_model) VALUES (42, 'Test', 1, 0, 'm')`,
+		// Already migrated (or queued by the new build) before the rollback.
+		`INSERT INTO dialog_events (user_id, dialog_id, kind, payload, tg_message_id, status)
+		 VALUES (42, 7, 'message', '{"role":"user","content":"before rollback"}', 10, 'attached')`,
+		// What the rolled-back build left behind.
+		`CREATE TABLE pending_user_inputs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			dialog_id INTEGER NOT NULL,
+			tg_message_id INTEGER NOT NULL,
+			payload TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			attached_trace_id INTEGER,
+			created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+			updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+		)`,
+		`INSERT INTO pending_user_inputs (user_id, dialog_id, tg_message_id, payload)
+		 VALUES (42, 7, 10, '{"role":"user","content":"before rollback"}')`,
+		`INSERT INTO pending_user_inputs (user_id, dialog_id, tg_message_id, payload)
+		 VALUES (42, 7, 11, '{"role":"user","content":"during rollback"}')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("expected the redeploy to start despite the overlap, got %v", err)
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM dialog_events WHERE tg_message_id IN (10, 11)`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("expected the overlapping row kept once and the new one copied, got %d rows", count)
+	}
+	if has, err := tableExists(db.DB, "pending_user_inputs"); err != nil || has {
+		t.Fatalf("expected pending_user_inputs dropped, has=%v err=%v", has, err)
+	}
+}

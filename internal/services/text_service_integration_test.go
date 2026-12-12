@@ -28,10 +28,10 @@ func TestTextServiceIntegrationSimpleTextTurnPersistsTraceAndUsage(t *testing.T)
 		},
 	})
 
-	_, err := h.textService.handleLLMRequest(context.Background(), h.user, testDialogID, 101, llm.Message{
+	err := h.runChatTurn(t, 101, llm.Message{
 		Role:    llm.RoleUser,
 		Content: "hello",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,10 +83,10 @@ func TestTextServiceIntegrationToolLoopPersistsProtocolOrderedTrace(t *testing.T
 		},
 	})
 
-	_, err := h.textService.handleLLMRequest(context.Background(), h.user, testDialogID, 201, llm.Message{
+	err := h.runChatTurn(t, 201, llm.Message{
 		Role:    llm.RoleUser,
 		Content: "what do you remember?",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,14 +155,14 @@ func TestTextServiceIntegrationToolErrorContinuesTurn(t *testing.T) {
 		},
 	})
 
-	resp, err := h.textService.handleLLMRequest(context.Background(), h.user, testDialogID, 401, llm.Message{
+	err := h.runChatTurn(t, 401, llm.Message{
 		Role:    llm.RoleUser,
 		Content: "remember something",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("expected the turn to survive a malformed tool call, got: %v", err)
 	}
-	if resp != "Sorry, let me try that again." {
+	if resp := h.finalAnswer(t); resp != "Sorry, let me try that again." {
 		t.Fatalf("final response: got %q", resp)
 	}
 
@@ -206,15 +206,15 @@ func TestTextServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T
 	}
 	h := newTextServiceIntegrationHarness(t, streams)
 
-	resp, err := h.textService.handleLLMRequest(context.Background(), h.user, testDialogID, 501, llm.Message{
+	err := h.runChatTurn(t, 501, llm.Message{
 		Role:    llm.RoleUser,
 		Content: "keep looping forever",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("expected a graceful stop at the iteration cap, got error: %v", err)
 	}
-	if resp == "" {
-		t.Fatal("expected a non-empty message when the iteration cap is hit")
+	if resp := h.finalAnswer(t); resp != capMessage {
+		t.Fatalf("expected the iteration-cap notice as the final answer, got %q", resp)
 	}
 
 	requests := h.llmClient.requestsSnapshot()
@@ -223,29 +223,21 @@ func TestTextServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T
 	}
 }
 
-func TestTextServiceIntegrationRetryReplacesLastExchange(t *testing.T) {
+func TestTextServiceIntegrationRetryReplacesOnlyTheFinalAnswer(t *testing.T) {
 	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{{TextDelta: "first answer"}},
 		{{TextDelta: "retry answer"}},
 	})
 
-	_, err := h.textService.handleLLMRequest(context.Background(), h.user, testDialogID, 301, llm.Message{
+	err := h.runChatTurn(t, 301, llm.Message{
 		Role:    llm.RoleUser,
 		Content: "try this",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	userMsg, tgMsgID, err := h.traceStore.PopForRetry(h.user.Id, testDialogID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tgMsgID != 301 || userMsg.Content != "try this" {
-		t.Fatalf("popped message: tg=%d msg=%#v", tgMsgID, userMsg)
-	}
-
-	if err := h.textService.RetryWithMessage(context.Background(), h.user, testDialogID, tgMsgID, userMsg, nil); err != nil {
+	if err := h.textService.Retry(context.Background(), h.user, testDialogID, 302); err != nil {
 		t.Fatal(err)
 	}
 
@@ -253,9 +245,66 @@ func TestTextServiceIntegrationRetryReplacesLastExchange(t *testing.T) {
 	if len(events) != 2 {
 		t.Fatalf("trace events len after retry: got %d want 2: %#v", len(events), events)
 	}
-	finalPayload := decodePayload[models.ModelMsgPayload](t, events[1].Payload)
-	if finalPayload.Content != "retry answer" {
-		t.Fatalf("final retry content: got %q", finalPayload.Content)
+	if got := decodePayload[models.UserMsgPayload](t, events[0].Payload).Content; got != "try this" {
+		t.Fatalf("expected the user's message kept, got %q", got)
+	}
+	if got := decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content; got != "retry answer" {
+		t.Fatalf("final retry content: got %q", got)
+	}
+	// The retried request carries the user's message once, not a re-added copy.
+	requests := h.llmClient.requestsSnapshot()
+	users := 0
+	for _, m := range requests[1].Messages {
+		if m.Role == llm.RoleUser && m.Content == "try this" {
+			users++
+		}
+	}
+	if users != 1 {
+		t.Fatalf("expected the user's message once in the retried request, got %d", users)
+	}
+}
+
+func TestTextServiceIntegrationRetryKeepsToolCallsAndDoesNotRerunThem(t *testing.T) {
+	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+		{{ToolCalls: []llm.ToolCall{{ID: "call_1", Index: 0, Name: "list_memories", Arguments: "{}"}}}},
+		{{TextDelta: "first answer"}},
+		{{TextDelta: "retry answer"}},
+	})
+
+	err := h.runChatTurn(t, 201, llm.Message{
+		Role:    llm.RoleUser,
+		Content: "what do you remember?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.textService.Retry(context.Background(), h.user, testDialogID, 202); err != nil {
+		t.Fatal(err)
+	}
+
+	events := h.traceEvents(t, testDialogID)
+	wantTypes := []string{models.EventTypeUserMsg, models.EventTypeModelMsg, models.EventTypeToolResult, models.EventTypeModelMsg}
+	if len(events) != len(wantTypes) {
+		t.Fatalf("expected user, tool call, tool result, new answer; got %d events", len(events))
+	}
+	for i, want := range wantTypes {
+		if events[i].EventType != want {
+			t.Fatalf("event %d: got %s want %s", i, events[i].EventType, want)
+		}
+	}
+	if got := decodePayload[models.ModelMsgPayload](t, events[3].Payload).Content; got != "retry answer" {
+		t.Fatalf("expected the regenerated answer, got %q", got)
+	}
+	// Three model calls in total: the tool call and the answer, then one for the retry.
+	// The tool wasn't run again: its single result is reused.
+	requests := h.llmClient.requestsSnapshot()
+	if len(requests) != 3 {
+		t.Fatalf("expected one model call for the retry, got %d calls in total", len(requests))
+	}
+	retried := requests[2].Messages
+	if last := retried[len(retried)-1]; last.Role != llm.RoleTool || last.ToolResult == nil || last.ToolResult.CallID != "call_1" {
+		t.Fatalf("expected the retry to continue from the kept tool result, got %#v", last)
 	}
 }
 
@@ -455,6 +504,30 @@ func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent)
 		textService: textService,
 		llmClient:   llmClient,
 	}
+}
+
+// runChatTurn writes msg to the trace the way the dialog worker does when it takes a
+// queued message, then runs it through RunQueuedTurn, the entry point production uses.
+func (h *textServiceIntegrationHarness) runChatTurn(t *testing.T, tgMsgID int64, msg llm.Message) error {
+	t.Helper()
+	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, msg, tgMsgID)
+	if err != nil {
+		return err
+	}
+	input := UserInput{TraceID: mctx.UserTraceID, TgMessageID: tgMsgID, Message: msg}
+	return h.textService.RunQueuedTurn(context.Background(), h.user, mctx, []UserInput{input}, nil)
+}
+
+// finalAnswer returns the content of the dialog's last trace event, which must be a
+// model message.
+func (h *textServiceIntegrationHarness) finalAnswer(t *testing.T) string {
+	t.Helper()
+	events := h.traceEvents(t, testDialogID)
+	last := events[len(events)-1]
+	if last.EventType != models.EventTypeModelMsg {
+		t.Fatalf("expected the dialog to end with a model message, got %s", last.EventType)
+	}
+	return decodePayload[models.ModelMsgPayload](t, last.Payload).Content
 }
 
 func (h *textServiceIntegrationHarness) traceEvents(t *testing.T, dialogID int64) []models.TraceEvent {

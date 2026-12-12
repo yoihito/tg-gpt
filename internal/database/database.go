@@ -421,7 +421,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_dialog_events_tg_message
 `
 
 // migratePendingUserInputsToDialogEvents moves rows from the old chat-only queue into
-// dialog_events as message events and drops the old table.
+// dialog_events as message events and drops the old table. Rows already in
+// dialog_events are skipped: after a rollback to a build that still uses the old table
+// and a redeploy, both tables can hold the same Telegram message.
 func (db *DB) migratePendingUserInputsToDialogEvents() error {
 	has, err := tableExists(db.DB, "pending_user_inputs")
 	if err != nil {
@@ -439,7 +441,7 @@ func (db *DB) migratePendingUserInputsToDialogEvents() error {
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`
-		INSERT INTO dialog_events (user_id, dialog_id, kind, payload, tg_message_id, status, created_at, updated_at)
+		INSERT OR IGNORE INTO dialog_events (user_id, dialog_id, kind, payload, tg_message_id, status, created_at, updated_at)
 		SELECT user_id, dialog_id, 'message', payload, tg_message_id, status, created_at, updated_at
 		FROM pending_user_inputs
 		ORDER BY id`); err != nil {

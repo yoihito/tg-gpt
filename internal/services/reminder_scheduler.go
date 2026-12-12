@@ -13,7 +13,7 @@ import (
 
 // DialogEventQueue queues work on a dialog — satisfied by *TurnDispatcher.
 type DialogEventQueue interface {
-	Enqueue(ctx context.Context, user models.User, ev repositories.NewDialogEvent) error
+	Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error
 }
 
 // ReminderScheduler is the producer half of reminders: a 30s tick that claims every due
@@ -24,7 +24,6 @@ type DialogEventQueue interface {
 // event for the same occurrence, which ReminderFirer skips as no longer due.
 type ReminderScheduler struct {
 	reminderRepo *repositories.ReminderRepo
-	userRepo     *repositories.UserRepo
 	queue        DialogEventQueue
 
 	ticker    *time.Ticker
@@ -34,16 +33,8 @@ type ReminderScheduler struct {
 	isRunning bool
 }
 
-func NewReminderScheduler(
-	reminderRepo *repositories.ReminderRepo,
-	userRepo *repositories.UserRepo,
-	queue DialogEventQueue,
-) *ReminderScheduler {
-	return &ReminderScheduler{
-		reminderRepo: reminderRepo,
-		userRepo:     userRepo,
-		queue:        queue,
-	}
+func NewReminderScheduler(reminderRepo *repositories.ReminderRepo, queue DialogEventQueue) *ReminderScheduler {
+	return &ReminderScheduler{reminderRepo: reminderRepo, queue: queue}
 }
 
 func (s *ReminderScheduler) StartScheduler(ctx context.Context) error {
@@ -119,13 +110,7 @@ func (s *ReminderScheduler) claimAndEnqueue(ctx context.Context, reminder models
 		slog.InfoContext(ctx, "Reminder already claimed or closed", "reminder_id", reminder.ID)
 		return
 	}
-	user, err := s.userRepo.GetUser(reminder.UserID)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get user for reminder", "error", err, "user_id", reminder.UserID)
-		releaseReminderClaim(ctx, s.reminderRepo, reminder.ID)
-		return
-	}
-	if err := s.queue.Enqueue(ctx, user, reminderEvent(reminder)); err != nil {
+	if err := s.queue.Enqueue(ctx, reminderEvent(reminder)); err != nil {
 		slog.ErrorContext(ctx, "Failed to queue reminder", "error", err, "reminder_id", reminder.ID)
 		releaseReminderClaim(ctx, s.reminderRepo, reminder.ID)
 	}

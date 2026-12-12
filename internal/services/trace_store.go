@@ -88,26 +88,37 @@ func (t *TraceStore) AppendUserMsgBatchTx(
 	return t.trace.AppendBatchTx(tx, userID, dialogID, events)
 }
 
-// PopForRetry removes the dialog's latest exchange (its user_msg and everything after
-// it) and returns the user message so it can be replayed. Returns
-// repositories.ErrNoUserMessage if the dialog has no user message.
-func (t *TraceStore) PopForRetry(userID, dialogID int64) (llm.Message, int64, error) {
-	e, err := t.trace.PopLatestExchange(userID, dialogID)
-	if err != nil {
-		return llm.Message{}, 0, err
-	}
-	return userMsgFromEvent(e)
-}
-
-// LatestUserMessage returns the dialog's most recent user message without removing it,
-// so /retry can check it can be retried before popping it.
-func (t *TraceStore) LatestUserMessage(userID, dialogID int64) (llm.Message, error) {
+// LatestUserInput returns the dialog's most recent user message as a turn input.
+// Returns repositories.ErrNoUserMessage if the dialog has none.
+func (t *TraceStore) LatestUserInput(userID, dialogID int64) (UserInput, error) {
 	e, err := t.trace.LatestUserMsg(userID, dialogID)
 	if err != nil {
-		return llm.Message{}, err
+		return UserInput{}, err
 	}
-	msg, _, err := userMsgFromEvent(e)
-	return msg, err
+	msg, tgMsgID, err := userMsgFromEvent(e)
+	if err != nil {
+		return UserInput{}, err
+	}
+	return UserInput{TraceID: e.ID, TgMessageID: tgMsgID, Message: msg}, nil
+}
+
+// DropFinalAnswers removes the answers at the end of the dialog — model messages that
+// ask for no tools, including an interrupted note — so the last exchange can be
+// answered again from the same messages, tool calls and tool results.
+func (t *TraceStore) DropFinalAnswers(userID, dialogID int64) error {
+	for {
+		e, ok, err := t.trace.LatestEvent(userID, dialogID)
+		if err != nil || !ok {
+			return err
+		}
+		final, err := isFinalAnswer(e)
+		if err != nil || !final {
+			return err
+		}
+		if err := t.trace.DeleteFromEvent(userID, dialogID, e.ID); err != nil {
+			return err
+		}
+	}
 }
 
 func userMsgFromEvent(e models.TraceEvent) (llm.Message, int64, error) {
@@ -180,6 +191,28 @@ func (t *TraceStore) AppendToolResult(
 		EventType: models.EventTypeToolResult,
 		Payload:   payload,
 	})
+}
+
+// EndsWithAnswer reports whether the dialog's latest trace event is a final answer: a
+// model message that asks for no tools.
+func (t *TraceStore) EndsWithAnswer(userID, dialogID int64) (bool, error) {
+	e, ok, err := t.trace.LatestEvent(userID, dialogID)
+	if err != nil || !ok {
+		return false, err
+	}
+	return isFinalAnswer(e)
+}
+
+// isFinalAnswer reports whether e is a model message that asks for no tools.
+func isFinalAnswer(e models.TraceEvent) (bool, error) {
+	if e.EventType != models.EventTypeModelMsg {
+		return false, nil
+	}
+	var p models.ModelMsgPayload
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		return false, fmt.Errorf("parse model_msg payload: %w", err)
+	}
+	return len(p.ToolCalls) == 0, nil
 }
 
 // IsFirstTurn reports whether the dialog's entire user_msg history consists of exactly

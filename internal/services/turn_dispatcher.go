@@ -17,23 +17,25 @@ import (
 	"vadimgribanov.com/tg-gpt/pkg/logging"
 )
 
-// TurnDispatcher runs one actor per (user, dialog) over that dialog's event queue
-// (dialog_events). Producers — Telegram handlers, /retry, the reminder scheduler — only
-// enqueue; the actor takes one unit of work at a time, in queue order, and hands it to
-// the handler for its kind:
+// TurnDispatcher runs each dialog's queue (dialog_events) through a worker that takes
+// one unit of work at a time, in queue order:
 //
 //	for {
-//	    work := next()        // wait for event
+//	    work := next()        // the oldest pending event (plus the messages queued with it)
 //	    if work == nil { exit }
 //	    handle(work)          // build context → Runner → emit → after-turn plugins
 //	}
 //
+// Producers — Telegram handlers, /retry, the reminder scheduler — store an event and
+// poke the dialog's worker, starting one if none is running. A worker exits when its
+// queue is empty.
+//
 // Units never mix kinds: pending messages coalesce into one chat turn, while a reminder
 // or a retry runs on its own. Messages that arrive during a chat turn are folded into it
 // via Runner's mid-turn drain; messages that arrive during a reminder run wait for the
-// next unit. Everything that writes a dialog's trace goes through its actor, so turns
-// never interleave. Besides scheduling, the dispatcher writes the user's queued messages
-// to the trace when it takes them, and marks a turn the user cancelled.
+// next unit. Units of one dialog never overlap, so their trace writes don't interleave.
+// Besides scheduling, the dispatcher writes queued messages to the trace when it takes
+// them, and notes a chat turn the user cancelled.
 type TurnDispatcher struct {
 	db         *database.DB
 	events     *repositories.DialogEventRepo
@@ -43,16 +45,15 @@ type TurnDispatcher struct {
 	users      userLoader
 	maxPending int
 
-	// rootCtx is cancelled to abort work in progress; stopping is closed first, so
-	// actors stop taking new units and exit once their current unit is done.
+	// rootCtx is cancelled to abort the units still running when Stop's grace period
+	// ends.
 	rootCtx  context.Context
 	abortAll context.CancelFunc
-	stopping chan struct{}
 	wg       sync.WaitGroup
 
 	mu      sync.Mutex
-	stopped bool
-	active  map[conversationKey]*activeConversation
+	stopped bool                             // no new workers or units after Stop
+	active  map[conversationKey]*dialogState // dialogs with a running worker
 }
 
 // chatHandler runs chat units — satisfied by *TextService.
@@ -82,24 +83,22 @@ const interruptedNote = "[Interrupted by the user before this answer was finishe
 // ErrDialogBusy is returned by EnqueueRetry while the dialog is working.
 var ErrDialogBusy = errors.New("dialog is busy")
 
+// errUserCancelled is the cancel cause /cancel gives the unit it stops.
+var errUserCancelled = errors.New("cancelled by the user")
+
 type conversationKey struct {
 	userID   int64
 	dialogID int64
 }
 
-type activeConversation struct {
-	// user is the latest user snapshot from an enqueue, used for the next unit.
-	user models.User
-	// pendingSignal is set when an event is enqueued while the actor is running, so an
-	// actor that just found the queue empty re-checks instead of exiting.
-	pendingSignal bool
-	// taking is set while the actor takes its next unit out of the queue, and
-	// cancelUnit while a unit runs; /cancel acts on whichever is in progress.
-	taking     bool
-	cancelUnit context.CancelFunc
-	unitKind   string
-	// cancelled records that /cancel reached the unit being taken or run.
-	cancelled bool
+// dialogState is a running worker's state, guarded by TurnDispatcher.mu.
+type dialogState struct {
+	// dirty is set when an event is queued while the worker runs, so the worker looks
+	// at the queue again before exiting.
+	dirty bool
+	// cancel stops the unit being taken or run (nil between units). It exists before
+	// the unit is taken, so a /cancel that arrives meanwhile still reaches it.
+	cancel context.CancelCauseFunc
 }
 
 type dialogWork struct {
@@ -127,8 +126,7 @@ func NewTurnDispatcher(
 		maxPending: 100,
 		rootCtx:    rootCtx,
 		abortAll:   abortAll,
-		stopping:   make(chan struct{}),
-		active:     make(map[conversationKey]*activeConversation),
+		active:     make(map[conversationKey]*dialogState),
 	}
 }
 
@@ -147,12 +145,7 @@ func (d *TurnDispatcher) Start(ctx context.Context) error {
 		return err
 	}
 	for _, ref := range refs {
-		user, err := d.users.GetUser(ref.UserID)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to load user for queued dialog", "error", err, "user_id", ref.UserID, "dialog_id", ref.DialogID)
-			continue
-		}
-		d.signal(conversationKey{userID: ref.UserID, dialogID: ref.DialogID}, user)
+		d.poke(conversationKey{userID: ref.UserID, dialogID: ref.DialogID})
 	}
 	if len(refs) > 0 {
 		slog.InfoContext(ctx, "Resumed dialogs with queued events", "count", len(refs))
@@ -164,13 +157,10 @@ func (d *TurnDispatcher) Start(ctx context.Context) error {
 // then it cancels whatever is still running and waits for it to exit. Queued events,
 // including ones enqueued after Stop, stay queued for the next Start.
 func (d *TurnDispatcher) Stop(ctx context.Context) error {
+	// Under the lock, so no poke can start a worker (wg.Add) once Wait may be running.
 	d.mu.Lock()
-	if !d.stopped {
-		d.stopped = true
-		close(d.stopping)
-	}
+	d.stopped = true
 	d.mu.Unlock()
-
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -190,7 +180,7 @@ func (d *TurnDispatcher) Stop(ctx context.Context) error {
 // Submit queues a chat message. Bursts of messages coalesce into one turn, which
 // replies to the latest of them.
 func (d *TurnDispatcher) Submit(ctx context.Context, user models.User, dialogID, tgMessageID int64, msg llm.Message) error {
-	return d.Enqueue(ctx, user, repositories.NewDialogEvent{
+	return d.Enqueue(ctx, repositories.NewDialogEvent{
 		UserID:      user.Id,
 		DialogID:    dialogID,
 		Kind:        repositories.DialogEventKindMessage,
@@ -206,7 +196,7 @@ func (d *TurnDispatcher) EnqueueRetry(ctx context.Context, user models.User, dia
 	if d.isActive(user.Id, dialogID) {
 		return ErrDialogBusy
 	}
-	return d.Enqueue(ctx, user, repositories.NewDialogEvent{
+	return d.Enqueue(ctx, repositories.NewDialogEvent{
 		UserID:      user.Id,
 		DialogID:    dialogID,
 		Kind:        repositories.DialogEventKindRetry,
@@ -215,12 +205,11 @@ func (d *TurnDispatcher) EnqueueRetry(ctx context.Context, user models.User, dia
 	})
 }
 
-// Enqueue persists an event and wakes the dialog's actor, starting it if idle. A
-// duplicate event (see DialogEventRepo.Insert) is not stored again, but still wakes the
-// actor, so an event left pending without a running actor gets picked up. After Stop
-// the event is still stored (Telegram has already acknowledged the update), and the
+// Enqueue stores an event and pokes the dialog's worker. A duplicate Telegram message
+// (see DialogEventRepo.Insert) isn't stored again but still pokes the worker. After
+// Stop the event is still stored (Telegram has already acknowledged the update) and the
 // next Start runs it.
-func (d *TurnDispatcher) Enqueue(ctx context.Context, user models.User, ev repositories.NewDialogEvent) error {
+func (d *TurnDispatcher) Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error {
 	inserted, err := d.events.Insert(ctx, ev)
 	if err != nil {
 		return err
@@ -229,100 +218,84 @@ func (d *TurnDispatcher) Enqueue(ctx context.Context, user models.User, ev repos
 		slog.InfoContext(ctx, "Telegram message already queued; ignoring the duplicate",
 			"user_id", ev.UserID, "dialog_id", ev.DialogID, "tg_message_id", ev.TgMessageID)
 	}
-	d.signal(conversationKey{userID: ev.UserID, dialogID: ev.DialogID}, user)
+	d.poke(conversationKey{userID: ev.UserID, dialogID: ev.DialogID})
 	return nil
 }
 
 // CancelDialog cancels what the user has asked for so far in the dialog: queued
-// messages and retries are discarded, and the chat or retry unit being taken or run is
-// cancelled. A cancelled chat turn stays in history, marked as interrupted. Reminders,
-// queued or running, are left alone: a cancelled one would only release its claim and
-// fire again on the next scheduler tick.
+// messages and retries are discarded, and the chat or retry unit in progress is
+// stopped. A cancelled chat turn stays in history, noted as interrupted. Reminders,
+// queued or running, are left alone.
 func (d *TurnDispatcher) CancelDialog(ctx context.Context, userID, dialogID int64) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	// Under the lock, so the actor can't finish taking a unit between the discard and
-	// the flag below.
 	err := d.events.DiscardPendingUserRequests(ctx, userID, dialogID)
-	if a := d.active[conversationKey{userID: userID, dialogID: dialogID}]; a != nil {
-		switch {
-		case a.taking:
-			a.cancelled = true
-		case a.cancelUnit != nil && a.unitKind != repositories.DialogEventKindReminder:
-			a.cancelled = true
-			a.cancelUnit()
-		}
+	d.mu.Lock()
+	if s := d.active[conversationKey{userID: userID, dialogID: dialogID}]; s != nil && s.cancel != nil {
+		s.cancel(errUserCancelled)
 	}
+	d.mu.Unlock()
 	return err
 }
 
-func (d *TurnDispatcher) signal(key conversationKey, user models.User) {
+// poke makes sure the dialog's worker looks at its queue: it marks a running worker
+// dirty, or starts one.
+func (d *TurnDispatcher) poke(key conversationKey) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
 		return
 	}
-	if a := d.active[key]; a != nil {
-		a.pendingSignal = true
-		a.user = user
+	if s, ok := d.active[key]; ok {
+		s.dirty = true
 		return
 	}
-	a := &activeConversation{user: user}
-	d.active[key] = a
+	s := &dialogState{}
+	d.active[key] = s
 	d.wg.Add(1)
-	go d.run(key, a)
+	go d.run(key, s)
 }
 
-// run is the dialog's actor. It exits when the queue is empty, when the dispatcher
-// stops, or when it can't read the queue; the next enqueue starts a new one.
-func (d *TurnDispatcher) run(key conversationKey, a *activeConversation) {
+// run is the dialog's worker. It takes units until the queue is empty, then exits —
+// unless it was poked meanwhile. The exit decision and leaving d.active happen under
+// one lock, so a poke either marks this worker dirty in time or starts a new one.
+func (d *TurnDispatcher) run(key conversationKey, s *dialogState) {
 	defer d.wg.Done()
 	for {
-		d.mu.Lock()
-		select {
-		case <-d.stopping:
-			d.exitLocked(key, a)
-			d.mu.Unlock()
-			return
-		default:
-		}
-		a.taking = true
-		a.cancelled = false
-		a.pendingSignal = false
-		d.mu.Unlock()
-
-		work, err := d.next(d.rootCtx, key)
-
-		d.mu.Lock()
-		a.taking = false
-		if err != nil {
-			if d.rootCtx.Err() == nil {
-				slog.Error("Failed to take next dialog event", "error", err, "user_id", key.userID, "dialog_id", key.dialogID)
+		for !d.isStopped() {
+			// Loaded per unit, before taking it: a failure leaves the events queued,
+			// and a /change_model applies from the next unit on.
+			user, err := d.users.GetUser(key.userID)
+			if err != nil {
+				slog.Error("Failed to load user for dialog", "error", err, "user_id", key.userID, "dialog_id", key.dialogID)
+				break
 			}
-			d.exitLocked(key, a)
-			d.mu.Unlock()
-			return
-		}
-		if work == nil {
-			if a.pendingSignal {
-				d.mu.Unlock()
-				continue
+			ctx, cancel := context.WithCancelCause(d.rootCtx)
+			d.setCancel(s, cancel)
+			work, err := d.next(d.rootCtx, key)
+			if err == nil && work != nil {
+				d.handle(ctx, key, s, user, work)
 			}
-			// Deciding to exit and leaving d.active happen under one lock, so an
-			// enqueue either sees this actor and sets pendingSignal before we look, or
-			// finds no actor and starts a new one.
-			d.exitLocked(key, a)
+			d.setCancel(s, nil)
+			cancel(nil)
+			if err != nil {
+				if d.rootCtx.Err() == nil {
+					// The events stay queued; the next poke or Start retries them.
+					slog.Error("Failed to take next dialog event", "error", err, "user_id", key.userID, "dialog_id", key.dialogID)
+				}
+				break
+			}
+			if work == nil {
+				break
+			}
+		}
+
+		d.mu.Lock()
+		if !s.dirty || d.stopped {
+			delete(d.active, key)
 			d.mu.Unlock()
 			return
 		}
+		s.dirty = false
 		d.mu.Unlock()
-		d.handle(key, a, work)
-	}
-}
-
-func (d *TurnDispatcher) exitLocked(key conversationKey, a *activeConversation) {
-	if d.active[key] == a {
-		delete(d.active, key)
 	}
 }
 
@@ -405,27 +378,24 @@ func (d *TurnDispatcher) attachMessagesTx(tx *sql.Tx, key conversationKey) ([]Us
 	return inputs, nil
 }
 
-// handle runs one unit of work under its own context, which CancelDialog cancels.
-func (d *TurnDispatcher) handle(key conversationKey, a *activeConversation, work *dialogWork) {
-	ctx, cancel := context.WithCancel(logging.WithDialogUnit(d.rootCtx, key.userID, key.dialogID, work.event.ID))
-	defer cancel()
+// handle runs one unit of work. ctx is the unit's context, which /cancel may already
+// have cancelled while the unit was being taken; then a chat or retry unit is dropped
+// (a chat turn noted as interrupted). Reminders ignore /cancel by design: a scheduled
+// action, once started, runs to completion.
+func (d *TurnDispatcher) handle(ctx context.Context, key conversationKey, s *dialogState, user models.User, work *dialogWork) {
+	if work.kind == repositories.DialogEventKindReminder {
+		d.setCancel(s, nil)
+		ctx = d.rootCtx
+	}
+	ctx = logging.WithDialogUnit(ctx, key.userID, key.dialogID, work.event.ID)
 
-	d.mu.Lock()
-	if a.cancelled && work.kind != repositories.DialogEventKindReminder {
-		// /cancel arrived while the actor was taking this unit, after the discard could
-		// still reach it.
-		d.mu.Unlock()
+	if errors.Is(context.Cause(ctx), errUserCancelled) {
 		slog.InfoContext(ctx, "Dropping unit cancelled before it started", "kind", work.kind)
 		if work.kind == repositories.DialogEventKindMessage {
-			d.markInterrupted(ctx, key, work.inputs)
+			d.markInterrupted(ctx, key)
 		}
 		return
 	}
-	a.cancelled = false
-	a.cancelUnit = cancel
-	a.unitKind = work.kind
-	user := a.user
-	d.mu.Unlock()
 
 	var err error
 	switch work.kind {
@@ -442,16 +412,8 @@ func (d *TurnDispatcher) handle(key conversationKey, a *activeConversation, work
 	default:
 		err = fmt.Errorf("unknown dialog event kind %q", work.kind)
 	}
-
-	d.mu.Lock()
-	cancelled := a.cancelled
-	a.cancelUnit = nil
-	a.unitKind = ""
-	a.cancelled = false
-	d.mu.Unlock()
-
-	if cancelled && work.kind == repositories.DialogEventKindMessage {
-		d.markInterrupted(ctx, key, work.inputs)
+	if work.kind != repositories.DialogEventKindReminder && errors.Is(context.Cause(ctx), errUserCancelled) {
+		d.markInterrupted(ctx, key)
 	}
 	if err != nil && ctx.Err() == nil {
 		slog.ErrorContext(ctx, "Dialog unit failed", "error", err, "kind", work.kind)
@@ -472,17 +434,39 @@ func (d *TurnDispatcher) handleChat(ctx context.Context, key conversationKey, us
 	return d.chat.RunQueuedTurn(ctx, user, mctx, inputs, drain)
 }
 
-// markInterrupted records interruptedNote as the answer to a cancelled chat turn. The
-// user's messages stay in history, as coding agents keep them after an interrupt; a
-// tool call left without a result is paired with a stand-in on replay.
-func (d *TurnDispatcher) markInterrupted(ctx context.Context, key conversationKey, inputs []UserInput) {
-	mctx := TurnContext{UserID: key.userID, DialogID: key.dialogID, UserTraceID: inputs[0].TraceID}
+// markInterrupted records interruptedNote as the answer to a chat turn or retry the
+// user cancelled, unless the turn had already saved its final answer (the cancel arrived
+// while it was being delivered). The user's messages stay in history, as coding agents
+// keep them after an interrupt; a tool call left without a result is paired with a
+// stand-in on replay.
+func (d *TurnDispatcher) markInterrupted(ctx context.Context, key conversationKey) {
+	answered, err := d.trace.EndsWithAnswer(key.userID, key.dialogID)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to check the cancelled turn", "error", err)
+		return
+	}
+	if answered {
+		return
+	}
+	mctx := TurnContext{UserID: key.userID, DialogID: key.dialogID}
 	if _, err := d.trace.AppendModelMsg(mctx, interruptedNote, nil, "", 0); err != nil {
 		slog.ErrorContext(ctx, "Failed to record the interrupted turn", "error", err)
 	}
 }
 
-// isActive reports whether the dialog's actor is running.
+func (d *TurnDispatcher) setCancel(s *dialogState, cancel context.CancelCauseFunc) {
+	d.mu.Lock()
+	s.cancel = cancel
+	d.mu.Unlock()
+}
+
+func (d *TurnDispatcher) isStopped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopped
+}
+
+// isActive reports whether the dialog's worker is running.
 func (d *TurnDispatcher) isActive(userID, dialogID int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

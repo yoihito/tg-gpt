@@ -171,6 +171,25 @@ func (r *TraceRepo) GetEventsFrom(userID, dialogID, fromTurnIndex int64) ([]mode
 	return scanTraceEvents(rows)
 }
 
+// LatestEvent returns the dialog's most recent trace event; ok is false if it has none.
+func (r *TraceRepo) LatestEvent(userID, dialogID int64) (e models.TraceEvent, ok bool, err error) {
+	rows, err := r.db.Query(
+		`SELECT id, user_id, dialog_id, turn_index, event_type, payload, tg_message_id, model, created_at
+		 FROM trace_events WHERE user_id = ? AND dialog_id = ?
+		 ORDER BY turn_index DESC LIMIT 1`,
+		userID, dialogID,
+	)
+	if err != nil {
+		return models.TraceEvent{}, false, fmt.Errorf("query latest event: %w", err)
+	}
+	defer rows.Close()
+	events, err := scanTraceEvents(rows)
+	if err != nil || len(events) == 0 {
+		return models.TraceEvent{}, false, err
+	}
+	return events[0], true, nil
+}
+
 // CountUserTurns counts user_msg events (each one starts a turn) at or after
 // fromTurnIndex — i.e. how many turns are currently in the live window.
 func (r *TraceRepo) CountUserTurns(userID, dialogID, fromTurnIndex int64) (int64, error) {
@@ -237,50 +256,14 @@ func (r *TraceRepo) AdvanceCompaction(userID, dialogID, expectedWindowStart, new
 // ErrNoUserMessage means the dialog has no user message to retry.
 var ErrNoUserMessage = errors.New("no user message to retry")
 
-// PopLatestExchange removes and returns the most recent user_msg event and every later
-// event of the dialog (used by /retry).
-func (r *TraceRepo) PopLatestExchange(userID, dialogID int64) (models.TraceEvent, error) {
-	tx, err := r.db.Begin()
-	if err != nil {
-		return models.TraceEvent{}, err
-	}
-	defer tx.Rollback()
-
-	userMsg, err := latestUserMsg(tx, userID, dialogID)
-	if err != nil {
-		return models.TraceEvent{}, err
-	}
-
-	_, err = tx.Exec(
-		`DELETE FROM trace_events
-		 WHERE user_id = ? AND dialog_id = ? AND turn_index >= ?`,
-		userID, dialogID, userMsg.TurnIndex,
-	)
-	if err != nil {
-		return models.TraceEvent{}, fmt.Errorf("delete tail: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return models.TraceEvent{}, err
-	}
-	return userMsg, nil
-}
-
-// LatestUserMsg returns the dialog's most recent user_msg event without removing it.
+// LatestUserMsg returns the dialog's most recent user_msg event. Returns
+// ErrNoUserMessage if there is none.
 func (r *TraceRepo) LatestUserMsg(userID, dialogID int64) (models.TraceEvent, error) {
-	return latestUserMsg(r.db, userID, dialogID)
-}
-
-type rowQuerier interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
-func latestUserMsg(q rowQuerier, userID, dialogID int64) (models.TraceEvent, error) {
 	var userMsg models.TraceEvent
 	var tgMsgID sql.NullInt64
 	var model sql.NullString
 	var payload string
-	err := q.QueryRow(
+	err := r.db.QueryRow(
 		`SELECT id, user_id, dialog_id, turn_index, event_type, payload, tg_message_id, model, created_at
 		 FROM trace_events
 		 WHERE user_id = ? AND dialog_id = ? AND event_type = ?

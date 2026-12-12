@@ -81,9 +81,10 @@ func TestDispatchedRetryWithNothingToRetryRepliesToTheCommand(t *testing.T) {
 	}
 }
 
-func TestDispatchedRetryOfAnImageMessageLeavesTheExchangeAlone(t *testing.T) {
+func TestDispatchedRetryOfAnImageMessageRegeneratesTheAnswer(t *testing.T) {
 	h, d, fakeTg := dispatchedTextService(t, [][]llm.StreamEvent{
 		{{TextDelta: "a cat"}},
+		{{TextDelta: "a tabby cat"}},
 	})
 	ctx := context.Background()
 	photo := llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{
@@ -101,11 +102,12 @@ func TestDispatchedRetryOfAnImageMessageLeavesTheExchangeAlone(t *testing.T) {
 	waitDialogIdle(t, d, h.user, testDialogID)
 
 	sent, replyTos := fakeTg.sentMessages(), fakeTg.sentReplyTos()
-	if len(sent) != 2 || sent[1] != "Cannot retry multi-content messages" || replyTos[1] != "502" {
-		t.Fatalf("expected the refusal to reply to the /retry command, got %#v replying to %v", sent, replyTos)
+	if len(sent) != 2 || sent[1] != "a tabby cat" || replyTos[1] != "501" {
+		t.Fatalf("expected the regenerated answer replying to the photo, got %#v replying to %v", sent, replyTos)
 	}
-	if events := h.traceEvents(t, testDialogID); len(events) != 2 {
-		t.Fatalf("expected the refused retry to leave the exchange in place, got %d events", len(events))
+	events := h.traceEvents(t, testDialogID)
+	if len(events) != 2 || len(decodePayload[models.UserMsgPayload](t, events[0].Payload).MultiContent) != 2 {
+		t.Fatalf("expected the photo message kept with its new answer, got %d events", len(events))
 	}
 }
 

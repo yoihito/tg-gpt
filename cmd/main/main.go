@@ -155,7 +155,7 @@ func main() {
 	}
 	reminderFirer := services.NewReminderFirer(reminderRepo, userRepo, prefRepo, traceStore, b, textService)
 	turnDispatcher := services.NewTurnDispatcher(db, dialogEventRepo, traceStore, textService, reminderFirer, userRepo)
-	reminderScheduler := services.NewReminderScheduler(reminderRepo, userRepo, turnDispatcher)
+	reminderScheduler := services.NewReminderScheduler(reminderRepo, turnDispatcher)
 
 	b.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
 		return func(c tele.Context) error {
@@ -188,8 +188,10 @@ func main() {
 	)
 
 	// SIGINT/SIGTERM stops the bot's poller, which returns b.Start() below and runs the
-	// deferred shutdown: scheduler first, then the dispatcher, then the database.
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	// deferred shutdown: scheduler first, then the dispatcher, then the database. Its own
+	// name, not ctx: the request middleware above derives every update's context from
+	// ctx, and an update still being handled at shutdown must not be cancelled.
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// Started before the scheduler, stopped after it (defers run in reverse), so the
@@ -206,7 +208,7 @@ func main() {
 		}
 	}()
 
-	if err := reminderScheduler.StartScheduler(ctx); err != nil {
+	if err := reminderScheduler.StartScheduler(sigCtx); err != nil {
 		slog.ErrorContext(ctx, "Error starting reminder scheduler", "error", err)
 		return
 	}
@@ -217,7 +219,7 @@ func main() {
 	}()
 
 	go func() {
-		<-ctx.Done()
+		<-sigCtx.Done()
 		slog.Info("Shutting down")
 		b.Stop()
 	}()

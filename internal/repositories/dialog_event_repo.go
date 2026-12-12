@@ -119,7 +119,9 @@ func (r *DialogEventRepo) OldestPendingTx(tx *sql.Tx, userID, dialogID int64) (*
 
 // ListPendingMessagesTx returns the dialog's pending messages that were queued before
 // any other pending event, in the order the user sent them. Messages queued after a
-// pending retry or reminder wait for it, so units run in queue order.
+// pending retry or reminder wait for it, so units run in strict queue order. This is by
+// design: such a message is not drained into a running chat turn either, even though it
+// then waits for the reminder to finish.
 func (r *DialogEventRepo) ListPendingMessagesTx(tx *sql.Tx, userID, dialogID int64, limit int) ([]DialogEvent, error) {
 	if limit <= 0 {
 		limit = 100

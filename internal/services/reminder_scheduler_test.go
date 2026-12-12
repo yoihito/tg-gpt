@@ -81,10 +81,17 @@ func newTestBot(t *testing.T, url string) *tele.Bot {
 // syncFiringQueue fires each queued reminder immediately, standing in for the dialog
 // actor so these tests exercise claim → fire → reschedule end to end. Queueing order
 // and per-dialog serialization are covered by the TurnDispatcher tests.
-type syncFiringQueue struct{ firer *ReminderFirer }
+type syncFiringQueue struct {
+	firer *ReminderFirer
+	users *repositories.UserRepo
+}
 
-func (q syncFiringQueue) Enqueue(ctx context.Context, user models.User, ev repositories.NewDialogEvent) error {
+func (q syncFiringQueue) Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error {
 	payload, err := json.Marshal(ev.Payload)
+	if err != nil {
+		return err
+	}
+	user, err := q.users.GetUser(ev.UserID)
 	if err != nil {
 		return err
 	}
@@ -94,7 +101,7 @@ func (q syncFiringQueue) Enqueue(ctx context.Context, user models.User, ev repos
 // newSyncReminders builds a scheduler whose claimed reminders fire synchronously.
 func newSyncReminders(repos reminderTestRepos, bot *tele.Bot, runner ScheduledActionRunner) (*ReminderScheduler, *ReminderFirer) {
 	firer := NewReminderFirer(repos.reminderRepo, repos.userRepo, repos.prefRepo, NewTraceStore(repos.traceRepo), bot, runner)
-	return NewReminderScheduler(repos.reminderRepo, repos.userRepo, syncFiringQueue{firer: firer}), firer
+	return NewReminderScheduler(repos.reminderRepo, syncFiringQueue{firer: firer, users: repos.userRepo}), firer
 }
 
 type scheduledRunnerFunc func(context.Context, models.User, models.Reminder) (bool, string, error)
@@ -459,7 +466,7 @@ type recordingQueue struct {
 	err    error
 }
 
-func (q *recordingQueue) Enqueue(ctx context.Context, user models.User, ev repositories.NewDialogEvent) error {
+func (q *recordingQueue) Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.err != nil {
@@ -472,7 +479,7 @@ func (q *recordingQueue) Enqueue(ctx context.Context, user models.User, ev repos
 func TestReminderSchedulerClaimsAndQueuesWithoutFiring(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	queue := &recordingQueue{}
-	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, queue)
+	scheduler := NewReminderScheduler(repos.reminderRepo, queue)
 	remindAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, DialogID: 42, Message: "drink water", RemindAt: remindAt,
@@ -502,7 +509,7 @@ func TestReminderSchedulerClaimsAndQueuesWithoutFiring(t *testing.T) {
 
 func TestReminderSchedulerReleasesClaimWhenQueueingFails(t *testing.T) {
 	repos := newReminderTestRepos(t)
-	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, &recordingQueue{err: errors.New("db locked")})
+	scheduler := NewReminderScheduler(repos.reminderRepo, &recordingQueue{err: errors.New("db locked")})
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, Message: "drink water", RemindAt: time.Now().Add(-time.Minute),
 	})
@@ -523,7 +530,7 @@ func TestReminderSchedulerReleasesClaimWhenQueueingFails(t *testing.T) {
 
 func TestReminderSchedulerStartStopAndRestart(t *testing.T) {
 	repos := newReminderTestRepos(t)
-	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, &recordingQueue{})
+	scheduler := NewReminderScheduler(repos.reminderRepo, &recordingQueue{})
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
 		if err := scheduler.StartScheduler(ctx); err != nil {
@@ -607,7 +614,7 @@ func TestDispatcherStopCancelsAFloodedReminderAndReleasesIt(t *testing.T) {
 			return true, "scheduled answer", nil
 		}))
 	dispatcher := NewTurnDispatcher(repos.db, repositories.NewDialogEventRepo(repos.db), traceStore, &fakeChatHandler{}, firer, repos.userRepo)
-	scheduler := NewReminderScheduler(repos.reminderRepo, repos.userRepo, dispatcher)
+	scheduler := NewReminderScheduler(repos.reminderRepo, dispatcher)
 
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, DialogID: 42, Message: "scheduled action", RemindAt: time.Now().Add(-time.Minute),

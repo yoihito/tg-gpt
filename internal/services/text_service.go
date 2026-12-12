@@ -158,18 +158,6 @@ func scheduledActionSystemPrompt(ctx context.Context) (string, error) {
 	return base + scheduledActionPromptSuffix, nil
 }
 
-func (h *TextService) RetryWithMessage(
-	ctx context.Context,
-	user models.User,
-	dialogID int64,
-	tgUserMessageId int64,
-	userMsg llm.Message,
-	streamer *telegram_utils.TelegramStreamer,
-) error {
-	_, err := h.handleLLMRequest(ctx, user, dialogID, tgUserMessageId, userMsg, streamer)
-	return err
-}
-
 // notifyResultKey carries a per-call result sink for the notify_user tool through
 // context. A context value (rather than a field somewhere shared) is needed because
 // h.scheduledActionAgent's ToolSet/handler closures are built once in NewTextService and
@@ -240,11 +228,6 @@ type UserInput struct {
 	TraceID     int64
 	TgMessageID int64
 	Message     llm.Message
-}
-
-func (h *TextService) handleLLMRequest(ctx context.Context, user models.User, dialogID int64, tgUserMessageId int64, newMessage llm.Message, streamer *telegram_utils.TelegramStreamer) (string, error) {
-	resp, _, err := h.runSingleInputTurn(ctx, user, dialogID, tgUserMessageId, newMessage, streamer, h.defaultAgent, h.runner)
-	return resp, err
 }
 
 func (h *TextService) buildDefaultToolSet() *ToolSet {
@@ -359,32 +342,30 @@ func (h *TextService) runQueuedTurn(
 	return err
 }
 
-// Retry replaces the dialog's last exchange with a fresh answer to the same message,
-// replying to that message. Notices (nothing to retry, unsupported message) reply to
-// the /retry command itself.
+// Retry answers the dialog's last exchange again. Only the final answer is replaced:
+// the user's messages, the tool calls and their results stay, and tools that already
+// ran aren't run again — the model re-answers from the same facts. The new answer
+// replies to the user's message; a notice (nothing to retry) replies to the /retry
+// command itself.
 func (h *TextService) Retry(ctx context.Context, user models.User, dialogID, commandMsgID int64) error {
 	notices := h.replyStream(user, dialogID, commandMsgID)
-	// Checked before popping: a refused retry must leave the exchange in place. Retry
-	// runs as the dialog's unit of work, so nothing changes the trace in between.
-	latest, err := h.trace.LatestUserMessage(user.Id, dialogID)
-	switch {
-	case errors.Is(err, repositories.ErrNoUserMessage):
+	latest, err := h.trace.LatestUserInput(user.Id, dialogID)
+	if errors.Is(err, repositories.ErrNoUserMessage) {
 		h.notice(ctx, notices, "No messages found")
 		return nil
-	case err != nil:
-		h.noticeFailure(ctx, notices)
-		return err
-	case len(latest.Parts) > 0:
-		h.notice(ctx, notices, "Cannot retry multi-content messages")
-		return nil
 	}
-	userMsg, tgMsgID, err := h.trace.PopForRetry(user.Id, dialogID)
+	if err == nil {
+		err = h.trace.DropFinalAnswers(user.Id, dialogID)
+	}
 	if err != nil {
 		h.noticeFailure(ctx, notices)
 		return err
 	}
-	reply := h.replyStream(user, dialogID, tgMsgID)
-	if err := h.RetryWithMessage(ctx, user, dialogID, tgMsgID, userMsg, reply); err != nil {
+	// The input is already in the trace, so the replayed history includes it once; it
+	// is passed for retrieval and the reply target.
+	reply := h.replyStream(user, dialogID, latest.TgMessageID)
+	mctx := TurnContext{UserID: user.Id, DialogID: dialogID, UserTraceID: latest.TraceID}
+	if err := h.runQueuedTurn(ctx, user, mctx, []UserInput{latest}, reply, nil); err != nil {
 		h.noticeFailure(ctx, reply)
 		return err
 	}
@@ -443,9 +424,9 @@ func (h *TextService) resolveModel(ctx context.Context, user models.User) (strin
 	return modelToUse, nil
 }
 
-// runSingleInputTurn handles the single-user-input entry points (plain text/vision
-// messages, retries, scheduled actions): it prepares the user, begins a fresh trace
-// turn, and runs def against that one input. The returned TurnContext identifies the
+// runSingleInputTurn runs a turn for one input that isn't in the trace yet (a scheduled
+// action's synthetic message): it prepares the user, begins a fresh trace turn, and
+// runs def against that one input. The returned TurnContext identifies the
 // trace turn it began (zero if it never got that far), so a caller can discard it.
 func (h *TextService) runSingleInputTurn(
 	ctx context.Context,
