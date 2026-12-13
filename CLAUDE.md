@@ -32,8 +32,11 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 3. `internal/delivery/tgbot/handlers.go` - Telegram bot handlers and routing
 
 **Service Layer:**
+- `services/turn_dispatcher.go` - Per-dialog durable queue (`dialog_events`) and its short-lived worker; one unit of work at a time per topic
+- `services/text_service.go` - Runs chat turns, `/retry` and scheduled actions
+- `services/runner.go` - Agent loop: model call, tools, mid-turn steering, plugin hooks
+- `services/retriever.go` - Builds the prompt from the trace, summary and retrieved memory
 - `services/llm_client_proxy.go` - Multi-provider LLM client abstraction
-- `services/text_service.go` - Text processing and conversation management
 - `services/voice_service.go` - Voice transcription via OpenAI Whisper
 
 **Adapter Pattern:**
@@ -42,9 +45,10 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 - `adapters/streams.go` - Common streaming interface
 
 **Data Layer:**
-- `repositories/messages_repo.go` - Message storage and retrieval
+- `repositories/trace_repo.go` - Conversation trace (user, model and tool events)
+- `repositories/dialog_event_repo.go` - Per-dialog queue of messages, reminders and retries
 - `repositories/user_repo.go` - User state management
-- `models/` - Core data models (User, Interaction)
+- `models/` - Core data models
 
 ### Key Features
 
@@ -53,9 +57,9 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 - Runtime model switching via `/change_model` command
 - Unified streaming interface across providers
 
-**Authentication & Rate Limiting:**
+**Authentication & Concurrency:**
 - User authentication via `ALLOWED_USER_ID` environment variable
-- Concurrent request limiting via `middleware/rate_limiter.go`
+- No request rate limiter: the dispatcher serialises work per dialog, and Telegram send limits belong in the delivery layer (`telegram_utils`)
 - Dialog identity is the Telegram message thread (forum topic); each topic in the user's DM is an independent conversation, no app-level timeout or counter
 
 **Message Types:**
@@ -75,21 +79,21 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 ### Application Config
 Edit `config/application.yaml` to:
 - Add/remove supported models
-- Set max concurrent requests per user
+- Tune memory, retrieval and compaction thresholds
 
 ### Bot Commands
 - `/start` - Welcome message
-- `/retry` - Retry last message
+- `/retry` - Regenerate the last final answer (keeps tool calls and results)
 - `/current_model` - Show current model
 - `/change_model` - Switch between available models
 - `/cancel` - Cancel current request
 
 ## Database
 
-Uses SQLite with in-memory storage for:
-- User state (current model, dialog context)
-- Message history and interactions
-- Request tracking for rate limiting
+Uses an on-disk SQLite database (WAL mode, `_txlock=immediate`) for:
+- User state (current model)
+- The conversation trace and per-dialog event queue
+- Memory (preferences, facts, episodes) and reminders
 
 ## Deployment
 

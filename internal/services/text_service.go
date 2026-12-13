@@ -301,6 +301,13 @@ func (h *TextService) registerWebSearchTools(ts *ToolSet) {
 
 const failedAnswerNotice = "Failed to answer the message"
 
+// interruptedNote is recorded as the answer to a turn that was cancelled — by /cancel
+// or by shutdown — before it saved a final answer, so later turns see the request was
+// interrupted rather than left unanswered. The user's messages stay in history, as
+// coding agents keep them after an interrupt; a tool call left without a result is
+// paired with a stand-in on replay.
+const interruptedNote = "[Interrupted before this answer was finished. Any tool it had started may have partially run.]"
+
 // RunQueuedTurn answers a batch of queued chat messages (already written to the trace)
 // as one turn, replying to the latest message of the batch. drainNewInputs folds in
 // messages that arrive while the turn runs. On failure the user gets a notice, unless
@@ -314,9 +321,7 @@ func (h *TextService) RunQueuedTurn(
 ) error {
 	streamer := h.replyStream(user, mctx.DialogID, inputs[len(inputs)-1].TgMessageID)
 	err := h.runQueuedTurn(ctx, user, mctx, inputs, streamer, drainNewInputs)
-	if err != nil {
-		h.noticeFailure(ctx, streamer)
-	}
+	h.finishTurn(ctx, user, mctx.DialogID, streamer, err)
 	return err
 }
 
@@ -348,6 +353,9 @@ func (h *TextService) runQueuedTurn(
 // replies to the user's message; a notice (nothing to retry) replies to the /retry
 // command itself.
 func (h *TextService) Retry(ctx context.Context, user models.User, dialogID, commandMsgID int64) error {
+	if err := ctx.Err(); err != nil {
+		return err // cancelled before it started: leave the old answer in place
+	}
 	notices := h.replyStream(user, dialogID, commandMsgID)
 	latest, err := h.trace.LatestUserInput(user.Id, dialogID)
 	if errors.Is(err, repositories.ErrNoUserMessage) {
@@ -358,18 +366,45 @@ func (h *TextService) Retry(ctx context.Context, user models.User, dialogID, com
 		err = h.trace.DropFinalAnswers(user.Id, dialogID)
 	}
 	if err != nil {
-		h.noticeFailure(ctx, notices)
+		h.notice(ctx, notices, failedAnswerNotice)
 		return err
 	}
 	// The input is already in the trace, so the replayed history includes it once; it
 	// is passed for retrieval and the reply target.
 	reply := h.replyStream(user, dialogID, latest.TgMessageID)
 	mctx := TurnContext{UserID: user.Id, DialogID: dialogID, UserTraceID: latest.TraceID}
-	if err := h.runQueuedTurn(ctx, user, mctx, []UserInput{latest}, reply, nil); err != nil {
-		h.noticeFailure(ctx, reply)
-		return err
+	err = h.runQueuedTurn(ctx, user, mctx, []UserInput{latest}, reply, nil)
+	h.finishTurn(ctx, user, dialogID, reply, err)
+	return err
+}
+
+// finishTurn handles a turn that failed: a cancelled one is noted as interrupted in
+// the trace, any other failure gets a notice in the chat.
+func (h *TextService) finishTurn(ctx context.Context, user models.User, dialogID int64, streamer *telegram_utils.TelegramStreamer, err error) {
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		h.markInterrupted(ctx, user, dialogID)
+	default:
+		h.notice(ctx, streamer, failedAnswerNotice)
 	}
-	return nil
+}
+
+// markInterrupted records interruptedNote as the dialog's answer, unless the turn had
+// already saved its final answer (it was cancelled while that answer was delivered).
+func (h *TextService) markInterrupted(ctx context.Context, user models.User, dialogID int64) {
+	answered, err := h.trace.EndsWithAnswer(user.Id, dialogID)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to check the interrupted turn", "error", err)
+		return
+	}
+	if answered {
+		return
+	}
+	mctx := TurnContext{UserID: user.Id, DialogID: dialogID}
+	if _, err := h.trace.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, Content: interruptedNote}, "", 0); err != nil {
+		slog.ErrorContext(ctx, "Failed to record the interrupted turn", "error", err)
+	}
 }
 
 func (h *TextService) replyStream(user models.User, dialogID, msgID int64) *telegram_utils.TelegramStreamer {
@@ -377,15 +412,6 @@ func (h *TextService) replyStream(user models.User, dialogID, msgID int64) *tele
 		return nil
 	}
 	return h.replies.ReplyTo(user.ChatId, dialogID, msgID)
-}
-
-// noticeFailure tells the user a turn failed, unless it was cancelled (/cancel,
-// /retry or shutdown), which needs no notice.
-func (h *TextService) noticeFailure(ctx context.Context, streamer *telegram_utils.TelegramStreamer) {
-	if ctx.Err() != nil {
-		return
-	}
-	h.notice(ctx, streamer, failedAnswerNotice)
 }
 
 func (h *TextService) notice(ctx context.Context, streamer *telegram_utils.TelegramStreamer, text string) {
@@ -461,8 +487,7 @@ func (h *TextService) runSingleInputTurn(
 	)
 	mctx, err := h.trace.BeginTurn(user.Id, dialogID, newMessage, tgUserMessageId)
 	if err != nil {
-		slog.ErrorContext(ctx, "Error beginning turn", "error", err)
-		return "", TurnContext{}, err
+		return "", TurnContext{}, fmt.Errorf("begin turn: %w", err)
 	}
 
 	inputs := []UserInput{
@@ -476,7 +501,10 @@ func (h *TextService) runSingleInputTurn(
 	return resp, mctx, err
 }
 
-// runTurn runs def through runner and forwards its RunStream to streamer. This is the
+// runTurn runs def through runner and forwards its RunStream to streamer. Errors are
+// returned wrapped with the step that failed, not logged here: every caller (the dialog
+// worker, the reminder firer) logs them once, and a cancelled turn isn't logged at all.
+// This is the
 // only place TextService touches telegram_utils — Runner itself never does, so nothing
 // Telegram-specific needs to exist as a plugin. Which runner is passed in is what
 // decides side effects like consolidation (see NewTextService) — def alone never does.
@@ -495,8 +523,7 @@ func (h *TextService) runTurn(
 	}
 	stream, err := runner.Run(ctx, def, user, mctx, inputs, RunOptions{DrainInputs: drainNewInputs})
 	if err != nil {
-		slog.ErrorContext(ctx, "Got an error while starting the agent run", "error", err)
-		return "", err
+		return "", fmt.Errorf("start agent run: %w", err)
 	}
 
 	for stream.Next() {
@@ -505,29 +532,25 @@ func (h *TextService) runTurn(
 		case RunEventStreamDelta, RunEventNotice:
 			if streamer != nil {
 				if err := streamer.SendEvent(event.StreamEvent); err != nil {
-					slog.ErrorContext(ctx, "Got an error while sending chunk", "error", err)
-					return "", err
+					return "", fmt.Errorf("send chunk: %w", err)
 				}
 			}
 		case RunEventIterationEnd:
 			if streamer != nil {
 				if err := streamer.Flush(); err != nil {
-					slog.ErrorContext(ctx, "Got an error while flushing stream", "error", err)
-					return "", err
+					return "", fmt.Errorf("flush stream: %w", err)
 				}
 			}
 		case RunEventToolCallStarted:
 			if streamer != nil && event.StatusMessage != "" && !streamer.HasOutput() {
 				if err := streamer.SendStatus(event.StatusMessage); err != nil {
-					slog.ErrorContext(ctx, "Error sending search status", "error", err)
-					return "", err
+					return "", fmt.Errorf("send tool status: %w", err)
 				}
 			}
 		}
 	}
 	if err := stream.Err(); err != nil {
-		slog.ErrorContext(ctx, "Got an error while running the agent turn", "error", err)
-		return "", err
+		return "", fmt.Errorf("run agent turn: %w", err)
 	}
 
 	result := stream.Result()

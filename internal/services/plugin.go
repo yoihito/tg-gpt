@@ -29,10 +29,11 @@ type BeforeModelCallHook interface {
 }
 
 // AfterModelCallHook runs once per iteration, after the provider stream has fully
-// drained. toolCalls is empty on the turn's final (no-tool-call) iteration, including the
-// synthetic iteration produced when the iteration cap is hit.
+// drained, with the assistant message it produced. msg.ToolCalls is empty on the turn's
+// final (no-tool-call) iteration, including the synthetic iteration produced when the
+// iteration cap is hit.
 type AfterModelCallHook interface {
-	AfterModelCall(ctx context.Context, rc *RunContext, content string, toolCalls []llm.ToolCall, usage llm.Usage) error
+	AfterModelCall(ctx context.Context, rc *RunContext, msg llm.Message, usage llm.Usage) error
 }
 
 // BeforeToolCallHook runs once per tool call, before it executes.
@@ -67,6 +68,10 @@ type RunContext struct {
 	// an estimate. WindowCompactor reads this in AfterTurn to decide whether the live
 	// trace-replay window has grown past its token budget.
 	LastInputTokens int64
+	// Tainted is set once a tool that reads untrusted content (llm.Tool.ReadsUntrusted)
+	// has run this turn. From then on tools that write memory are refused, and the
+	// turn's answer isn't mined for memories.
+	Tainted bool
 }
 
 // dispatch calls fn on every plugin implementing hook interface H, stopping at (and

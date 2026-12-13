@@ -106,19 +106,7 @@ func (t *TraceStore) LatestUserInput(userID, dialogID int64) (UserInput, error) 
 // ask for no tools, including an interrupted note — so the last exchange can be
 // answered again from the same messages, tool calls and tool results.
 func (t *TraceStore) DropFinalAnswers(userID, dialogID int64) error {
-	for {
-		e, ok, err := t.trace.LatestEvent(userID, dialogID)
-		if err != nil || !ok {
-			return err
-		}
-		final, err := isFinalAnswer(e)
-		if err != nil || !final {
-			return err
-		}
-		if err := t.trace.DeleteFromEvent(userID, dialogID, e.ID); err != nil {
-			return err
-		}
-	}
+	return t.trace.DeleteTrailingAnswers(userID, dialogID)
 }
 
 func userMsgFromEvent(e models.TraceEvent) (llm.Message, int64, error) {
@@ -152,14 +140,14 @@ func (t *TraceStore) DiscardTurn(mctx TurnContext) error {
 // AppendModelMsg records the assistant's response (with any tool calls) as a model_msg event.
 func (t *TraceStore) AppendModelMsg(
 	mctx TurnContext,
-	content string,
-	toolCalls []llm.ToolCall,
+	msg llm.Message,
 	model string,
 	tgMsgID int64,
 ) (int64, error) {
 	payload := models.ModelMsgPayload{
-		Content:   content,
-		ToolCalls: toolCalls,
+		Content:       msg.Content,
+		ToolCalls:     msg.ToolCalls,
+		ProviderState: msg.ProviderState,
 	}
 	var tgPtr *int64
 	if tgMsgID != 0 {
@@ -196,23 +184,7 @@ func (t *TraceStore) AppendToolResult(
 // EndsWithAnswer reports whether the dialog's latest trace event is a final answer: a
 // model message that asks for no tools.
 func (t *TraceStore) EndsWithAnswer(userID, dialogID int64) (bool, error) {
-	e, ok, err := t.trace.LatestEvent(userID, dialogID)
-	if err != nil || !ok {
-		return false, err
-	}
-	return isFinalAnswer(e)
-}
-
-// isFinalAnswer reports whether e is a model message that asks for no tools.
-func isFinalAnswer(e models.TraceEvent) (bool, error) {
-	if e.EventType != models.EventTypeModelMsg {
-		return false, nil
-	}
-	var p models.ModelMsgPayload
-	if err := json.Unmarshal(e.Payload, &p); err != nil {
-		return false, fmt.Errorf("parse model_msg payload: %w", err)
-	}
-	return len(p.ToolCalls) == 0, nil
+	return t.trace.EndsWithAnswer(userID, dialogID)
 }
 
 // IsFirstTurn reports whether the dialog's entire user_msg history consists of exactly

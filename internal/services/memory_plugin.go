@@ -44,8 +44,8 @@ func (p *MemoryPlugin) BeforeTurn(ctx context.Context, rc *RunContext) error {
 	return nil
 }
 
-func (p *MemoryPlugin) AfterModelCall(ctx context.Context, rc *RunContext, content string, toolCalls []llm.ToolCall, usage llm.Usage) error {
-	_, err := p.trace.AppendModelMsg(rc.TurnCtx, content, toolCalls, rc.Model, 0)
+func (p *MemoryPlugin) AfterModelCall(ctx context.Context, rc *RunContext, msg llm.Message, usage llm.Usage) error {
+	_, err := p.trace.AppendModelMsg(rc.TurnCtx, msg, rc.Model, 0)
 	return err
 }
 
@@ -72,5 +72,9 @@ var _ AfterTurnHook = (*ConsolidationPlugin)(nil)
 
 func (p *ConsolidationPlugin) AfterTurn(ctx context.Context, rc *RunContext, finalResponse string) {
 	queryText := joinUserInputText(rc.Inputs)
+	if rc.Tainted {
+		// The answer may repeat injected web content; learn only from the user's words.
+		finalResponse = ""
+	}
 	go p.consolidator.EndTurn(context.WithoutCancel(ctx), rc.TurnCtx, queryText, finalResponse)
 }

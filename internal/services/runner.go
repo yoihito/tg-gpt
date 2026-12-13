@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 
@@ -18,6 +19,10 @@ import (
 const maxToolIterations = 25
 
 const capMessage = "I hit an internal limit handling this request (too many tool calls in a row). Please try again or rephrase your request."
+
+// taintedWriteRefusal is returned to the model instead of running a memory-writing tool
+// after untrusted content was read this turn.
+const taintedWriteRefusal = "Refused: this turn read untrusted web content, so memories and reminders can't be saved in it. Tell the user what you would save and ask them to confirm in their next message."
 
 const visionUnsupportedMessage = "The current model can't read images. Switch to a vision-capable model with /change_model, or resend without the image."
 
@@ -204,6 +209,7 @@ func (s *runStreamImpl) Next() bool {
 				Messages:   s.rc.History,
 				Tools:      tools,
 				ToolChoice: llm.ToolChoiceAuto,
+				CacheKey:   fmt.Sprintf("%d:%d", s.rc.TurnCtx.UserID, s.rc.TurnCtx.DialogID),
 			})
 			if err != nil {
 				return s.fail(err)
@@ -226,14 +232,20 @@ func (s *runStreamImpl) Next() bool {
 			if err := s.current.Err(); err != nil && !errors.Is(err, io.EOF) {
 				return s.fail(err)
 			}
-			content := s.accumulator.AccumulatedResponse()
-			toolCalls := s.accumulator.GetToolCalls()
+			msg := llm.Message{
+				Role:      llm.RoleAssistant,
+				Content:   s.accumulator.AccumulatedResponse(),
+				ToolCalls: s.accumulator.GetToolCalls(),
+			}
+			if items := s.accumulator.ProviderItems(); len(items) > 0 {
+				msg.ProviderState = &llm.ProviderState{Model: s.rc.Model, Items: items}
+			}
 			usage := llm.Usage{
 				InputTokens:       s.accumulator.InputTokens(),
 				CachedInputTokens: s.accumulator.CachedInputTokens(),
 				OutputTokens:      s.accumulator.OutputTokens(),
 			}
-			if err := s.finalizeIteration(content, toolCalls, usage); err != nil {
+			if err := s.finalizeIteration(msg, usage); err != nil {
 				return s.fail(err)
 			}
 			s.phase = phaseIterationEnd
@@ -265,7 +277,7 @@ func (s *runStreamImpl) Next() bool {
 			}); err != nil {
 				return s.fail(err)
 			}
-			result, toolErr := s.def.Tools.Execute(s.ctx, s.rc.TurnCtx, s.rc.User, call)
+			result, toolErr := s.executeTool(call)
 			if err := dispatch(s.runner.plugins, func(h AfterToolCallHook) error {
 				return h.AfterToolCall(s.ctx, s.rc, call, result, toolErr)
 			}); err != nil {
@@ -324,7 +336,7 @@ func (s *runStreamImpl) fail(err error) bool {
 // model — used whenever a condition (iteration cap, an unsupported capability, ...)
 // means the turn must stop before ever reaching the provider.
 func (s *runStreamImpl) abortIteration(message string) bool {
-	if err := s.finalizeIteration(message, nil, llm.Usage{}); err != nil {
+	if err := s.finalizeIteration(llm.Message{Role: llm.RoleAssistant, Content: message}, llm.Usage{}); err != nil {
 		return s.fail(err)
 	}
 	s.event = RunEvent{Kind: RunEventNotice, StreamEvent: llm.StreamEvent{TextDelta: message}}
@@ -334,26 +346,36 @@ func (s *runStreamImpl) abortIteration(message string) bool {
 
 // finalizeIteration runs AfterModelCallHooks and appends the assistant's message to
 // history. Used for both real model-call iterations and the synthetic cap-hit iteration.
-func (s *runStreamImpl) finalizeIteration(content string, toolCalls []llm.ToolCall, usage llm.Usage) error {
+func (s *runStreamImpl) finalizeIteration(msg llm.Message, usage llm.Usage) error {
 	s.totalInputTokens += usage.InputTokens
 	s.totalCachedInputTokens += usage.CachedInputTokens
 	s.totalOutputTokens += usage.OutputTokens
-	s.finalResponse = content
-	s.pendingToolCalls = toolCalls
+	s.finalResponse = msg.Content
+	s.pendingToolCalls = msg.ToolCalls
 	s.toolIdx = 0
 
 	if err := dispatch(s.runner.plugins, func(h AfterModelCallHook) error {
-		return h.AfterModelCall(s.ctx, s.rc, content, toolCalls, usage)
+		return h.AfterModelCall(s.ctx, s.rc, msg, usage)
 	}); err != nil {
 		return err
 	}
-
-	msg := llm.Message{Role: llm.RoleAssistant, Content: content}
-	if len(toolCalls) > 0 {
-		msg.ToolCalls = toolCalls
-	}
 	s.rc.History = append(s.rc.History, msg)
 	return nil
+}
+
+// executeTool runs a tool call, applying the turn's taint rule: once a tool has read
+// untrusted content, tools that write memory are refused rather than run, so injected
+// text can't persist itself into later prompts or scheduled runs.
+func (s *runStreamImpl) executeTool(call llm.ToolCall) (string, error) {
+	def, _ := s.def.Tools.Lookup(call.Name)
+	if s.rc.Tainted && def.WritesMemory {
+		slog.WarnContext(s.ctx, "Refused memory write in a tainted turn", "tool", call.Name)
+		return taintedWriteRefusal, nil
+	}
+	if def.ReadsUntrusted {
+		s.rc.Tainted = true
+	}
+	return s.def.Tools.Execute(s.ctx, s.rc.TurnCtx, s.rc.User, call)
 }
 
 // drainInputs appends messages the user sent while the turn was running, between tool

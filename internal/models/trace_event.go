@@ -33,6 +33,8 @@ type UserMsgPayload struct {
 type ModelMsgPayload struct {
 	Content   string         `json:"content"`
 	ToolCalls []llm.ToolCall `json:"tool_calls,omitempty"`
+	// ProviderState is replayed to the same model on later calls (see llm.Message).
+	ProviderState *llm.ProviderState `json:"provider_state,omitempty"`
 }
 
 type ToolResultPayload struct {

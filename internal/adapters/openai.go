@@ -2,11 +2,13 @@ package adapters
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 	"vadimgribanov.com/tg-gpt/internal/llm"
@@ -60,7 +62,7 @@ func toOpenAIResponseRequest(request llm.Request) responses.ResponseNewParams {
 	params := responses.ResponseNewParams{
 		Model: shared.ResponsesModel(request.Model),
 		Input: responses.ResponseNewParamsInputUnion{
-			OfInputItemList: toOpenAIResponseInput(request.Messages),
+			OfInputItemList: toOpenAIResponseInput(request.Model, request.Messages),
 		},
 		Tools:             toOpenAIResponseTools(request.Tools),
 		ParallelToolCalls: openai.Bool(false),
@@ -68,6 +70,13 @@ func toOpenAIResponseRequest(request llm.Request) responses.ResponseNewParams {
 		Reasoning: shared.ReasoningParam{
 			Effort: shared.ReasoningEffortLow,
 		},
+		// With Store=false the server keeps no reasoning between calls; asking for
+		// it encrypted lets us send it back so tool steps don't re-reason from
+		// scratch and the prompt cache stays warm within a turn.
+		Include: []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+	}
+	if request.CacheKey != "" {
+		params.PromptCacheKey = openai.String(request.CacheKey)
 	}
 	return params
 }
@@ -135,7 +144,7 @@ func (a *OpenaiStreamAdapter) Close() error {
 	return err
 }
 
-func toOpenAIResponseInput(messages []llm.Message) responses.ResponseInputParam {
+func toOpenAIResponseInput(model string, messages []llm.Message) responses.ResponseInputParam {
 	out := make(responses.ResponseInputParam, 0, len(messages))
 	for _, msg := range messages {
 		switch msg.Role {
@@ -149,6 +158,9 @@ func toOpenAIResponseInput(messages []llm.Message) responses.ResponseInputParam 
 			}
 			out = append(out, responses.ResponseInputItemParamOfFunctionCallOutput(msg.ToolResult.CallID, output))
 		case llm.RoleAssistant:
+			if msg.Content != "" || len(msg.ToolCalls) > 0 {
+				out = append(out, reasoningItems(model, msg.ProviderState)...)
+			}
 			if msg.Content != "" {
 				out = append(out, responses.ResponseInputItemParamOfMessage(msg.Content, responses.EasyInputMessageRoleAssistant))
 			}
@@ -164,6 +176,22 @@ func toOpenAIResponseInput(messages []llm.Message) responses.ResponseInputParam 
 				out = append(out, responses.ResponseInputItemParamOfMessage(msg.Content, responses.EasyInputMessageRoleUser))
 			}
 		}
+	}
+	return out
+}
+
+// reasoningItems returns the reasoning items stored with an assistant message, but only
+// for the model that produced them: encrypted reasoning can't be read by another model.
+// The caller emits them only before an output item they belong to, since the API
+// rejects a reasoning item with nothing after it.
+func reasoningItems(model string, state *llm.ProviderState) []responses.ResponseInputItemUnionParam {
+	if state == nil || state.Model != model {
+		return nil
+	}
+	out := make([]responses.ResponseInputItemUnionParam, 0, len(state.Items))
+	for _, raw := range state.Items {
+		item := param.Override[responses.ResponseReasoningItemParam](raw)
+		out = append(out, responses.ResponseInputItemUnionParam{OfReasoning: &item})
 	}
 	return out
 }
@@ -202,6 +230,9 @@ func (a *OpenaiStreamAdapter) fromResponseStreamEvent(event responses.ResponseSt
 		return llm.StreamEvent{TextDelta: event.Delta}, true
 	case "response.output_item.done":
 		done := event.AsResponseOutputItemDone()
+		if done.Item.Type == "reasoning" {
+			return llm.StreamEvent{ProviderItem: json.RawMessage(done.Item.RawJSON())}, true
+		}
 		if done.Item.Type != "function_call" {
 			return llm.StreamEvent{}, false
 		}

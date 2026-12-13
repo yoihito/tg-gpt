@@ -427,7 +427,7 @@ func (r turnReturningRunner) RunScheduledAction(ctx context.Context, user models
 	if err != nil {
 		return ScheduledActionResult{}, err
 	}
-	if _, err := r.trace.AppendModelMsg(mctx, "", []llm.ToolCall{{ID: "c1", Name: "notify_user", Arguments: `{"message":"scheduled answer"}`}}, "m", 0); err != nil {
+	if _, err := r.trace.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Name: "notify_user", Arguments: `{"message":"scheduled answer"}`}}}, "m", 0); err != nil {
 		return ScheduledActionResult{}, err
 	}
 	return ScheduledActionResult{Notified: true, Message: "scheduled answer", Turn: mctx}, nil

@@ -400,9 +400,10 @@ func traceEventToMessage(e models.TraceEvent) (llm.Message, bool) {
 			return llm.Message{}, false
 		}
 		return llm.Message{
-			Role:      llm.RoleAssistant,
-			Content:   p.Content,
-			ToolCalls: p.ToolCalls,
+			Role:          llm.RoleAssistant,
+			Content:       p.Content,
+			ToolCalls:     p.ToolCalls,
+			ProviderState: p.ProviderState,
 		}, true
 	case models.EventTypeToolResult:
 		var p models.ToolResultPayload

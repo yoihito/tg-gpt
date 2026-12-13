@@ -56,10 +56,9 @@ type MemoryConfig struct {
 }
 
 type Config struct {
-	MaxConcurrentRequests int          `yaml:"max_concurrent_requests"`
-	DefaultModel          LLMModel     `yaml:"default_model"`
-	Models                []LLMModel   `yaml:"models"`
-	Memory                MemoryConfig `yaml:"memory"`
+	DefaultModel LLMModel     `yaml:"default_model"`
+	Models       []LLMModel   `yaml:"models"`
+	Memory       MemoryConfig `yaml:"memory"`
 }
 
 func LoadConfig() (*Config, error) {
@@ -109,10 +108,10 @@ func applyMemoryDefaults(m *MemoryConfig) {
 		m.Retrieval.EpisodesTopK = 2
 	}
 	if m.Retrieval.CompactionLowWaterTokens == 0 {
-		m.Retrieval.CompactionLowWaterTokens = 3000
+		m.Retrieval.CompactionLowWaterTokens = 12000
 	}
 	if m.Retrieval.CompactionHighWaterTokens == 0 {
-		m.Retrieval.CompactionHighWaterTokens = 6000
+		m.Retrieval.CompactionHighWaterTokens = 24000
 	}
 	if m.Retrieval.ScheduledCompactionTargetTokens == 0 {
 		m.Retrieval.ScheduledCompactionTargetTokens = 1000

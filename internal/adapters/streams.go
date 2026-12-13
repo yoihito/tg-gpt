@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -13,6 +14,7 @@ type StreamAccumulator struct {
 	cachedPromptTokens  int64
 	completionTokens    int64
 	toolCalls           map[int]llm.ToolCall
+	providerItems       []json.RawMessage
 }
 
 func NewStreamAccumulator() *StreamAccumulator {
@@ -30,6 +32,9 @@ func (s *StreamAccumulator) AddEvent(event llm.StreamEvent) {
 	}
 	for _, call := range event.ToolCalls {
 		s.addToolCallDelta(call)
+	}
+	if len(event.ProviderItem) > 0 {
+		s.providerItems = append(s.providerItems, event.ProviderItem)
 	}
 	if event.Usage != nil {
 		s.promptTokens += event.Usage.InputTokens
@@ -57,6 +62,11 @@ func (s *StreamAccumulator) addToolCallDelta(call llm.ToolCall) {
 
 func (s *StreamAccumulator) AccumulatedResponse() string {
 	return s.accumulatedResponse.String()
+}
+
+// ProviderItems returns the opaque provider output items seen, in stream order.
+func (s *StreamAccumulator) ProviderItems() []json.RawMessage {
+	return s.providerItems
 }
 
 func (s *StreamAccumulator) OutputTokens() int64 {

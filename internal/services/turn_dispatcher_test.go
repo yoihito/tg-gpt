@@ -465,9 +465,11 @@ func TestTurnDispatcherCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *tes
 	h := newTurnDispatcherHarness(t)
 	started := make(chan struct{}, 1)
 	var once sync.Once
+	var cause error
 	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
 		once.Do(func() { started <- struct{}{} })
 		<-ctx.Done()
+		cause = context.Cause(ctx)
 		return ctx.Err()
 	}
 
@@ -491,30 +493,12 @@ func TestTurnDispatcherCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *tes
 	if ev := h.reminders.handled(); len(ev) != 1 || ev[0].ReminderID != 9 {
 		t.Fatalf("expected the queued reminder to survive /cancel and run, got %#v", ev)
 	}
-	assertInterruptedTurn(t, h.traceEvents(t), "first")
-}
-
-// assertInterruptedTurn checks that a cancelled turn stays in history: the user's
-// message, then the interruption marker as its answer.
-func assertInterruptedTurn(t *testing.T, events []models.TraceEvent, userText string) {
-	t.Helper()
-	if len(events) != 2 || events[0].EventType != models.EventTypeUserMsg || events[1].EventType != models.EventTypeModelMsg {
-		t.Fatalf("expected the user's message and an interruption marker, got %d events", len(events))
-	}
-	var user models.UserMsgPayload
-	var model models.ModelMsgPayload
-	if err := json.Unmarshal(events[0].Payload, &user); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(events[1].Payload, &model); err != nil {
-		t.Fatal(err)
-	}
-	if user.Content != userText || model.Content != interruptedNote {
-		t.Fatalf("expected %q answered by the interruption marker, got %q / %q", userText, user.Content, model.Content)
+	if !errors.Is(cause, errUserCancelled) {
+		t.Fatalf("expected the running turn cancelled by the user, got cause %v", cause)
 	}
 }
 
-func TestTurnDispatcherCancelWhileTakingAUnitDropsItAndMarksIt(t *testing.T) {
+func TestTurnDispatcherCancelWhileTakingAUnitHandsItOverCancelled(t *testing.T) {
 	h := newTurnDispatcherHarness(t)
 	key := conversationKey{userID: h.user.Id, dialogID: testDialogID}
 	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "taken"}, TgMessageID: 1})
@@ -534,12 +518,18 @@ func TestTurnDispatcherCancelWhileTakingAUnitDropsItAndMarksIt(t *testing.T) {
 	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
 		t.Fatal(err)
 	}
+	var cause error
+	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
+		cause = context.Cause(ctx)
+		return ctx.Err()
+	}
 	h.dispatcher.handle(ctx, key, s, h.user, work)
 
-	if got := h.chat.batches(); len(got) != 0 {
-		t.Fatalf("expected the cancelled unit not to run, got %v", got)
+	// The chat handler gets the unit with a context already cancelled by the user, so it
+	// stops at its first step and records the interruption itself.
+	if !errors.Is(cause, errUserCancelled) {
+		t.Fatalf("expected the unit handed over already cancelled by the user, got cause %v", cause)
 	}
-	assertInterruptedTurn(t, h.traceEvents(t), "taken")
 }
 
 func TestTurnDispatcherCancelWhileTakingAReminderStillRunsIt(t *testing.T) {
@@ -584,40 +574,6 @@ func TestTurnDispatcherEnqueueDuringStopIsSafe(t *testing.T) {
 	}
 	if answered+h.pendingCount(t) != 50 {
 		t.Fatalf("expected every message answered or kept queued, got %d answered and %d pending", answered, h.pendingCount(t))
-	}
-}
-
-func TestTurnDispatcherCancelAfterTheAnswerWasSavedDoesNotMarkItInterrupted(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	saved := make(chan struct{})
-	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
-		// The final answer is saved; /cancel arrives while it is still being delivered.
-		mctx := TurnContext{UserID: h.user.Id, DialogID: testDialogID, UserTraceID: inputs[0].TraceID}
-		if _, err := NewTraceStore(h.traceRepo).AppendModelMsg(mctx, "the full answer", nil, "m", 0); err != nil {
-			return err
-		}
-		close(saved)
-		<-ctx.Done()
-		return ctx.Err()
-	}
-
-	h.submit(t, 1, "question")
-	<-saved
-	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
-		t.Fatal(err)
-	}
-	h.waitIdle(t)
-
-	events := h.traceEvents(t)
-	if len(events) != 2 {
-		t.Fatalf("expected the question and its answer only, got %d events", len(events))
-	}
-	var answer models.ModelMsgPayload
-	if err := json.Unmarshal(events[1].Payload, &answer); err != nil {
-		t.Fatal(err)
-	}
-	if answer.Content != "the full answer" {
-		t.Fatalf("expected no interruption note after a saved answer, got %q", answer.Content)
 	}
 }
 

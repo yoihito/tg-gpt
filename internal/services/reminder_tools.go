@@ -40,8 +40,9 @@ func NewReminderTools(
 func (s *ReminderTools) GetReminderTools() []llm.Tool {
 	return []llm.Tool{
 		{
-			Name:        "create_one_shot_reminder",
-			Description: "Create a single, non-repeating reminder. Use this whenever the user wants to be reminded exactly once.",
+			Name:         "create_one_shot_reminder",
+			WritesMemory: true,
+			Description:  "Create a single, non-repeating reminder. Use this whenever the user wants to be reminded exactly once.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -71,8 +72,9 @@ func (s *ReminderTools) GetReminderTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "create_recurring_reminder",
-			Description: "Create a reminder that repeats on a schedule. Use whenever the user mentions repetition (hourly, daily, weekly, monthly, every N hours/days/weeks/months).",
+			Name:         "create_recurring_reminder",
+			WritesMemory: true,
+			Description:  "Create a reminder that repeats on a schedule. Use whenever the user mentions repetition (hourly, daily, weekly, monthly, every N hours/days/weeks/months).",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -123,8 +125,9 @@ func (s *ReminderTools) GetReminderTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "cancel_reminder",
-			Description: "Cancel a reminder by its ID. For recurring reminders, this cancels all future occurrences.",
+			Name:         "cancel_reminder",
+			WritesMemory: true,
+			Description:  "Cancel a reminder by its ID. For recurring reminders, this cancels all future occurrences.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

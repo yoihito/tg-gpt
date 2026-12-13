@@ -171,23 +171,43 @@ func (r *TraceRepo) GetEventsFrom(userID, dialogID, fromTurnIndex int64) ([]mode
 	return scanTraceEvents(rows)
 }
 
-// LatestEvent returns the dialog's most recent trace event; ok is false if it has none.
-func (r *TraceRepo) LatestEvent(userID, dialogID int64) (e models.TraceEvent, ok bool, err error) {
-	rows, err := r.db.Query(
-		`SELECT id, user_id, dialog_id, turn_index, event_type, payload, tg_message_id, model, created_at
-		 FROM trace_events WHERE user_id = ? AND dialog_id = ?
+// finalAnswerSQL matches a trace event that is a final answer: a model message that
+// asks for no tools. tool_calls is omitted from the payload when empty.
+const finalAnswerSQL = `(event_type = 'model_msg' AND COALESCE(json_array_length(payload, '$.tool_calls'), 0) = 0)`
+
+// EndsWithAnswer reports whether the dialog's latest trace event is a final answer.
+func (r *TraceRepo) EndsWithAnswer(userID, dialogID int64) (bool, error) {
+	var final bool
+	err := r.db.QueryRow(
+		`SELECT `+finalAnswerSQL+` FROM trace_events
+		 WHERE user_id = ? AND dialog_id = ?
 		 ORDER BY turn_index DESC LIMIT 1`,
 		userID, dialogID,
+	).Scan(&final)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check latest event: %w", err)
+	}
+	return final, nil
+}
+
+// DeleteTrailingAnswers deletes the final answers at the end of the dialog: every
+// event after the last one that isn't a final answer.
+func (r *TraceRepo) DeleteTrailingAnswers(userID, dialogID int64) error {
+	_, err := r.db.Exec(
+		`DELETE FROM trace_events
+		 WHERE user_id = ? AND dialog_id = ? AND turn_index > (
+		   SELECT COALESCE(MAX(turn_index), -1) FROM trace_events
+		   WHERE user_id = ? AND dialog_id = ? AND NOT `+finalAnswerSQL+`
+		 )`,
+		userID, dialogID, userID, dialogID,
 	)
 	if err != nil {
-		return models.TraceEvent{}, false, fmt.Errorf("query latest event: %w", err)
+		return fmt.Errorf("delete trailing answers: %w", err)
 	}
-	defer rows.Close()
-	events, err := scanTraceEvents(rows)
-	if err != nil || len(events) == 0 {
-		return models.TraceEvent{}, false, err
-	}
-	return events[0], true, nil
+	return nil
 }
 
 // CountUserTurns counts user_msg events (each one starts a turn) at or after

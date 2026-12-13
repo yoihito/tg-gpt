@@ -40,7 +40,7 @@ func TestOpenAIResponseRequestWithToolsPreservesReasoning(t *testing.T) {
 }
 
 func TestOpenAIResponseInputMapsToolHistory(t *testing.T) {
-	input := toOpenAIResponseInput([]llm.Message{
+	input := toOpenAIResponseInput("gpt-test", []llm.Message{
 		{
 			Role: llm.RoleAssistant,
 			ToolCalls: []llm.ToolCall{
@@ -74,7 +74,7 @@ func TestOpenAIResponseInputMapsToolHistory(t *testing.T) {
 }
 
 func TestOpenAIResponseInputMapsVisionParts(t *testing.T) {
-	input := toOpenAIResponseInput([]llm.Message{
+	input := toOpenAIResponseInput("gpt-test", []llm.Message{
 		{
 			Role: llm.RoleUser,
 			Parts: []llm.ContentPart{
@@ -133,5 +133,82 @@ func TestOpenAIResponseStreamOutputItemDoneFunctionCall(t *testing.T) {
 	}
 	if converted.ToolCall.Arguments != `{"query":"test"}` {
 		t.Fatalf("tool call arguments: %+v", converted.ToolCall)
+	}
+}
+
+func TestOpenAIResponseRequestAsksForReasoningAndSetsCacheKey(t *testing.T) {
+	req := toOpenAIResponseRequest(llm.Request{Model: "gpt-test", CacheKey: "1:7"})
+
+	if len(req.Include) != 1 || req.Include[0] != responses.ResponseIncludableReasoningEncryptedContent {
+		t.Fatalf("include: got %v, want encrypted reasoning", req.Include)
+	}
+	if req.PromptCacheKey.Value != "1:7" {
+		t.Fatalf("prompt cache key: got %q", req.PromptCacheKey.Value)
+	}
+	if unset := toOpenAIResponseRequest(llm.Request{Model: "gpt-test"}); unset.PromptCacheKey.Valid() {
+		t.Fatalf("an empty cache key must not be sent: %q", unset.PromptCacheKey.Value)
+	}
+}
+
+func TestOpenAIResponseInputReplaysReasoningOnlyToTheModelThatMadeIt(t *testing.T) {
+	reasoning := json.RawMessage(`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"}`)
+	history := []llm.Message{
+		{
+			Role:          llm.RoleAssistant,
+			ToolCalls:     []llm.ToolCall{{ID: "call_1", Name: "web_search", Arguments: "{}"}},
+			ProviderState: &llm.ProviderState{Model: "gpt-a", Items: []json.RawMessage{reasoning}},
+		},
+		{Role: llm.RoleTool, ToolResult: &llm.ToolResult{CallID: "call_1", Name: "web_search", Output: "r"}},
+	}
+
+	tests := []struct {
+		model     string
+		wantTypes []string
+	}{
+		{"gpt-a", []string{"reasoning", "function_call", "function_call_output"}},
+		{"gpt-b", []string{"function_call", "function_call_output"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			data, err := json.Marshal(toOpenAIResponseInput(tt.model, history))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(tt.wantTypes) {
+				t.Fatalf("items: got %s, want types %v", data, tt.wantTypes)
+			}
+			for i, want := range tt.wantTypes {
+				if got[i]["type"] != want {
+					t.Fatalf("item %d: got %s, want types %v", i, data, tt.wantTypes)
+				}
+			}
+			if tt.model == "gpt-a" && got[0]["encrypted_content"] != "opaque" {
+				t.Fatalf("reasoning item was not sent verbatim: %s", data)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponseStreamKeepsReasoningItems(t *testing.T) {
+	data := []byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"}}`)
+	var event responses.ResponseStreamEventUnion
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatal(err)
+	}
+
+	converted, ok := (&OpenaiStreamAdapter{}).fromResponseStreamEvent(event)
+	if !ok {
+		t.Fatal("reasoning item was dropped")
+	}
+	var item map[string]any
+	if err := json.Unmarshal(converted.ProviderItem, &item); err != nil {
+		t.Fatalf("provider item: %v (%s)", err, converted.ProviderItem)
+	}
+	if item["type"] != "reasoning" || item["encrypted_content"] != "opaque" {
+		t.Fatalf("provider item: %s", converted.ProviderItem)
 	}
 }

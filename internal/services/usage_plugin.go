@@ -22,7 +22,7 @@ var _ AfterModelCallHook = (*UsagePlugin)(nil)
 
 // AfterModelCall persists usage but never fails the turn over it — a metrics-recording
 // hiccup shouldn't stop the user from getting their answer, matching prior behavior.
-func (p *UsagePlugin) AfterModelCall(ctx context.Context, rc *RunContext, content string, toolCalls []llm.ToolCall, usage llm.Usage) error {
+func (p *UsagePlugin) AfterModelCall(ctx context.Context, rc *RunContext, msg llm.Message, usage llm.Usage) error {
 	if usage.InputTokens == 0 && usage.OutputTokens == 0 {
 		return nil
 	}

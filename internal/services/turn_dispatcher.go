@@ -35,7 +35,7 @@ import (
 // via Runner's mid-turn drain; messages that arrive during a reminder run wait for the
 // next unit. Units of one dialog never overlap, so their trace writes don't interleave.
 // Besides scheduling, the dispatcher writes queued messages to the trace when it takes
-// them, and notes a chat turn the user cancelled.
+// them; what a cancelled turn leaves in history is up to its handler.
 type TurnDispatcher struct {
 	db         *database.DB
 	events     *repositories.DialogEventRepo
@@ -75,10 +75,6 @@ type userLoader interface {
 // staleEventAge bounds which queued messages and retries Start still runs after a
 // restart; older ones are discarded rather than answered out of the blue.
 const staleEventAge = 6 * time.Hour
-
-// interruptedNote is recorded as the answer to a chat turn the user cancelled, so later
-// turns see that the request was interrupted on purpose rather than left unanswered.
-const interruptedNote = "[Interrupted by the user before this answer was finished. Any tool it had started may have partially run.]"
 
 // ErrDialogBusy is returned by EnqueueRetry while the dialog is working.
 var ErrDialogBusy = errors.New("dialog is busy")
@@ -379,8 +375,8 @@ func (d *TurnDispatcher) attachMessagesTx(tx *sql.Tx, key conversationKey) ([]Us
 }
 
 // handle runs one unit of work. ctx is the unit's context, which /cancel may already
-// have cancelled while the unit was being taken; then a chat or retry unit is dropped
-// (a chat turn noted as interrupted). Reminders ignore /cancel by design: a scheduled
+// have cancelled while the unit was being taken; the handler then stops at its first
+// step and records the interruption itself. Reminders ignore /cancel by design: a scheduled
 // action, once started, runs to completion.
 func (d *TurnDispatcher) handle(ctx context.Context, key conversationKey, s *dialogState, user models.User, work *dialogWork) {
 	if work.kind == repositories.DialogEventKindReminder {
@@ -388,14 +384,6 @@ func (d *TurnDispatcher) handle(ctx context.Context, key conversationKey, s *dia
 		ctx = d.rootCtx
 	}
 	ctx = logging.WithDialogUnit(ctx, key.userID, key.dialogID, work.event.ID)
-
-	if errors.Is(context.Cause(ctx), errUserCancelled) {
-		slog.InfoContext(ctx, "Dropping unit cancelled before it started", "kind", work.kind)
-		if work.kind == repositories.DialogEventKindMessage {
-			d.markInterrupted(ctx, key)
-		}
-		return
-	}
 
 	var err error
 	switch work.kind {
@@ -411,9 +399,6 @@ func (d *TurnDispatcher) handle(ctx context.Context, key conversationKey, s *dia
 		err = d.chat.Retry(ctx, user, key.dialogID, cmdMsgID)
 	default:
 		err = fmt.Errorf("unknown dialog event kind %q", work.kind)
-	}
-	if work.kind != repositories.DialogEventKindReminder && errors.Is(context.Cause(ctx), errUserCancelled) {
-		d.markInterrupted(ctx, key)
 	}
 	if err != nil && ctx.Err() == nil {
 		slog.ErrorContext(ctx, "Dialog unit failed", "error", err, "kind", work.kind)
@@ -432,26 +417,6 @@ func (d *TurnDispatcher) handleChat(ctx context.Context, key conversationKey, us
 		return drained, err
 	}
 	return d.chat.RunQueuedTurn(ctx, user, mctx, inputs, drain)
-}
-
-// markInterrupted records interruptedNote as the answer to a chat turn or retry the
-// user cancelled, unless the turn had already saved its final answer (the cancel arrived
-// while it was being delivered). The user's messages stay in history, as coding agents
-// keep them after an interrupt; a tool call left without a result is paired with a
-// stand-in on replay.
-func (d *TurnDispatcher) markInterrupted(ctx context.Context, key conversationKey) {
-	answered, err := d.trace.EndsWithAnswer(key.userID, key.dialogID)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to check the cancelled turn", "error", err)
-		return
-	}
-	if answered {
-		return
-	}
-	mctx := TurnContext{UserID: key.userID, DialogID: key.dialogID}
-	if _, err := d.trace.AppendModelMsg(mctx, interruptedNote, nil, "", 0); err != nil {
-		slog.ErrorContext(ctx, "Failed to record the interrupted turn", "error", err)
-	}
 }
 
 func (d *TurnDispatcher) setCancel(s *dialogState, cancel context.CancelCauseFunc) {

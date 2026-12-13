@@ -26,8 +26,9 @@ func NewMemoryService(prefs *repositories.PreferenceRepo, consolidator *MemoryCo
 func (s *MemoryService) GetMemoryTools() []llm.Tool {
 	return []llm.Tool{
 		{
-			Name:        "save_memory",
-			Description: "Save a stable user preference (e.g. timezone, language, format, communication style). For durable facts about the user, use save_fact instead.",
+			Name:         "save_memory",
+			WritesMemory: true,
+			Description:  "Save a stable user preference (e.g. timezone, language, format, communication style). For durable facts about the user, use save_fact instead.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -63,8 +64,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "delete_memory",
-			Description: "Delete a preference by key.",
+			Name:         "delete_memory",
+			WritesMemory: true,
+			Description:  "Delete a preference by key.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -74,8 +76,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "save_fact",
-			Description: "Save a durable fact about the user, their life, work, or relationships. Use this for things you want to remember across sessions. For preferences (format, language, etc.) use save_memory instead.",
+			Name:         "save_fact",
+			WritesMemory: true,
+			Description:  "Save a durable fact about the user, their life, work, or relationships. Use this for things you want to remember across sessions. For preferences (format, language, etc.) use save_memory instead.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -92,8 +95,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "forget_about",
-			Description: "Mark all facts about a given subject as revoked (e.g. the user wants you to forget their job).",
+			Name:         "forget_about",
+			WritesMemory: true,
+			Description:  "Mark all facts about a given subject as revoked (e.g. the user wants you to forget their job).",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -111,8 +115,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:        "forget_episode",
-			Description: "Delete a stored episode by its ID. Use after list_episodes to find the right ID.",
+			Name:         "forget_episode",
+			WritesMemory: true,
+			Description:  "Delete a stored episode by its ID. Use after list_episodes to find the right ID.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

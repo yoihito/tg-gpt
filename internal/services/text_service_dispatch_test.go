@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -111,19 +112,88 @@ func TestDispatchedRetryOfAnImageMessageRegeneratesTheAnswer(t *testing.T) {
 	}
 }
 
-func TestFailureNoticeIsSentButNotForCancelledTurns(t *testing.T) {
+func TestAFailedTurnGetsANoticeAndACancelledOneAnInterruptedNote(t *testing.T) {
 	h, _, fakeTg := dispatchedTextService(t, nil)
 	streamer := h.textService.replyStream(h.user, testDialogID, 600)
+	if _, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 600); err != nil {
+		t.Fatal(err)
+	}
 
+	// Cancelled (by /cancel or by shutdown) before an answer was saved: noted in history,
+	// nothing sent to the chat.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	h.textService.noticeFailure(cancelled, streamer)
+	h.textService.finishTurn(cancelled, h.user, testDialogID, streamer, context.Canceled)
+	events := h.traceEvents(t, testDialogID)
+	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != interruptedNote {
+		t.Fatalf("expected the interrupted note as the answer, got %d events", len(events))
+	}
 	if sent := fakeTg.sentMessages(); len(sent) != 0 {
 		t.Fatalf("expected no notice for a cancelled turn, got %#v", sent)
 	}
 
-	h.textService.noticeFailure(context.Background(), streamer)
+	// Any other failure: a notice in the chat.
+	h.textService.finishTurn(context.Background(), h.user, testDialogID, streamer, errors.New("provider down"))
 	if sent := fakeTg.sentMessages(); len(sent) != 1 || sent[0] != failedAnswerNotice {
 		t.Fatalf("expected the failure notice, got %#v", sent)
+	}
+}
+
+func TestACancelledTurnWhoseAnswerWasSavedIsNotMarkedInterrupted(t *testing.T) {
+	h, _, _ := dispatchedTextService(t, nil)
+	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The final answer was saved; the cancel arrived while it was still being delivered.
+	if _, err := h.traceStore.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, Content: "the full answer"}, "m", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.textService.finishTurn(cancelled, h.user, testDialogID, nil, context.Canceled)
+
+	events := h.traceEvents(t, testDialogID)
+	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != "the full answer" {
+		t.Fatalf("expected the saved answer left as the last event, got %d events", len(events))
+	}
+}
+
+func TestACancelledTurnStartsNoModelCallAndIsMarkedInterrupted(t *testing.T) {
+	h, _, _ := dispatchedTextService(t, [][]llm.StreamEvent{{{TextDelta: "never sent"}}})
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// What the worker does with a unit /cancel reached while it was being taken.
+	if err := h.runChatTurnWithContext(cancelled, t, 800, llm.Message{Role: llm.RoleUser, Content: "cancelled early"}); err == nil {
+		t.Fatal("expected the cancelled turn to fail")
+	}
+
+	events := h.traceEvents(t, testDialogID)
+	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != interruptedNote {
+		t.Fatalf("expected the user's message answered by the interrupted note, got %d events", len(events))
+	}
+}
+
+func TestARetryCancelledBeforeItStartsKeepsTheOldAnswer(t *testing.T) {
+	h, _, _ := dispatchedTextService(t, nil)
+	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.traceStore.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, Content: "old answer"}, "m", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := h.textService.Retry(cancelled, h.user, testDialogID, 901); err == nil {
+		t.Fatal("expected the cancelled retry to stop")
+	}
+
+	events := h.traceEvents(t, testDialogID)
+	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != "old answer" {
+		t.Fatalf("expected the old answer kept, got %d events", len(events))
 	}
 }

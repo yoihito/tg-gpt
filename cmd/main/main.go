@@ -76,8 +76,6 @@ func main() {
 		}
 		allowedUserIDs = append(allowedUserIDs, id)
 	}
-	maxConcurrentRequests := appConfig.MaxConcurrentRequests
-	rateLimiter := middleware.RateLimiter{MaxConcurrentRequests: maxConcurrentRequests}
 	authenticator := middleware.UserAuthenticator{UserRepo: userRepo, AllowedUserIds: allowedUserIDs, AppConfig: *appConfig}
 
 	llmClientProxy := services.NewClientProxyFromConfig(appConfig)
@@ -179,7 +177,6 @@ func main() {
 
 	tgbot.RegisterHandlers(
 		b,
-		&rateLimiter,
 		voiceService,
 		turnDispatcher,
 		userRepo,

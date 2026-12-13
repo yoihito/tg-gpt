@@ -83,7 +83,7 @@ var _ AfterTurnHook = (*WindowCompactor)(nil)
 // with a zero-value Usage) — ignored rather than overwriting a real prior measurement
 // with it, since the abort path fires only after real iterations already ran and is
 // exactly when the context is largest, the last turn compaction should skip.
-func (w *WindowCompactor) AfterModelCall(ctx context.Context, rc *RunContext, content string, toolCalls []llm.ToolCall, usage llm.Usage) error {
+func (w *WindowCompactor) AfterModelCall(ctx context.Context, rc *RunContext, msg llm.Message, usage llm.Usage) error {
 	if usage.InputTokens > 0 {
 		rc.LastInputTokens = usage.InputTokens
 	}

@@ -12,7 +12,6 @@ import (
 
 	tele "gopkg.in/telebot.v3"
 	"vadimgribanov.com/tg-gpt/internal/llm"
-	"vadimgribanov.com/tg-gpt/internal/middleware"
 	"vadimgribanov.com/tg-gpt/internal/models"
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 	"vadimgribanov.com/tg-gpt/internal/services"
@@ -20,7 +19,6 @@ import (
 
 func RegisterHandlers(
 	bot *tele.Bot,
-	rateLimiter *middleware.RateLimiter,
 	voiceService *services.VoiceService,
 	turnDispatcher *services.TurnDispatcher,
 	userRepo *repositories.UserRepo,
@@ -28,7 +26,6 @@ func RegisterHandlers(
 	llmClientProxy *services.LLMClientProxy,
 ) {
 	handler := NewBotHandler(
-		rateLimiter,
 		voiceService,
 		turnDispatcher,
 		userRepo,
@@ -38,7 +35,6 @@ func RegisterHandlers(
 
 	bot.Handle("/cancel", func(c tele.Context) error {
 		user := c.Get("user").(models.User)
-		rateLimiter.CancelRequest(user)
 		handler.photoAlbums.cancel(user.Id, c.Chat().ID, c.Message().ThreadID)
 		dialogID := int64(c.Message().ThreadID)
 		return turnDispatcher.CancelDialog(c.Get("requestContext").(context.Context), user.Id, dialogID)
@@ -60,7 +56,6 @@ func RegisterHandlers(
 
 type BotHandler struct {
 	photoAlbums    *photoAlbumCollector
-	rateLimiter    *middleware.RateLimiter
 	voiceService   *services.VoiceService
 	dispatcher     *services.TurnDispatcher
 	userRepo       *repositories.UserRepo
@@ -69,7 +64,6 @@ type BotHandler struct {
 }
 
 func NewBotHandler(
-	rateLimiter *middleware.RateLimiter,
 	voiceService *services.VoiceService,
 	turnDispatcher *services.TurnDispatcher,
 	userRepo *repositories.UserRepo,
@@ -78,7 +72,6 @@ func NewBotHandler(
 ) *BotHandler {
 	return &BotHandler{
 		photoAlbums:    newPhotoAlbumCollector(time.Second),
-		rateLimiter:    rateLimiter,
 		voiceService:   voiceService,
 		dispatcher:     turnDispatcher,
 		userRepo:       userRepo,
@@ -200,8 +193,8 @@ func (h *BotHandler) RetryLastMessage(c tele.Context) error {
 		return err
 	}
 
-	// The dialog's actor pops the last exchange and re-runs it, replying to the original
-	// message.
+	// The dialog's worker keeps the last exchange's messages, tool calls and tool results,
+	// and replaces only its final answer, replying to the original message.
 	user := c.Get("user").(models.User)
 	err := h.dispatcher.EnqueueRetry(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID))
 	if errors.Is(err, services.ErrDialogBusy) {

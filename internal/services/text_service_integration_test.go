@@ -140,6 +140,39 @@ func TestTextServiceIntegrationToolLoopPersistsProtocolOrderedTrace(t *testing.T
 	}
 }
 
+func TestTextServiceIntegrationReasoningIsStoredAndReplayedOnLaterTurns(t *testing.T) {
+	reasoning := json.RawMessage(`{"type":"reasoning","id":"rs_1"}`)
+	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+		{{ProviderItem: reasoning}, {TextDelta: "first answer"}},
+		{{TextDelta: "second answer"}},
+	})
+
+	if err := h.runChatTurn(t, 301, llm.Message{Role: llm.RoleUser, Content: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.runChatTurn(t, 302, llm.Message{Role: llm.RoleUser, Content: "second"}); err != nil {
+		t.Fatal(err)
+	}
+
+	requests := h.llmClient.requestsSnapshot()
+	if len(requests) != 2 {
+		t.Fatalf("llm requests: got %d want 2", len(requests))
+	}
+	var replayed *llm.Message
+	for i, msg := range requests[1].Messages {
+		if msg.Role == llm.RoleAssistant && msg.Content == "first answer" {
+			replayed = &requests[1].Messages[i]
+		}
+	}
+	if replayed == nil {
+		t.Fatalf("first answer was not replayed: %#v", requests[1].Messages)
+	}
+	if replayed.ProviderState == nil || len(replayed.ProviderState.Items) != 1 ||
+		string(replayed.ProviderState.Items[0]) != string(reasoning) {
+		t.Fatalf("reasoning was not replayed from the trace: %#v", replayed.ProviderState)
+	}
+}
+
 func TestTextServiceIntegrationToolErrorContinuesTurn(t *testing.T) {
 	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{
@@ -510,12 +543,17 @@ func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent)
 // queued message, then runs it through RunQueuedTurn, the entry point production uses.
 func (h *textServiceIntegrationHarness) runChatTurn(t *testing.T, tgMsgID int64, msg llm.Message) error {
 	t.Helper()
+	return h.runChatTurnWithContext(context.Background(), t, tgMsgID, msg)
+}
+
+func (h *textServiceIntegrationHarness) runChatTurnWithContext(ctx context.Context, t *testing.T, tgMsgID int64, msg llm.Message) error {
+	t.Helper()
 	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, msg, tgMsgID)
 	if err != nil {
 		return err
 	}
 	input := UserInput{TraceID: mctx.UserTraceID, TgMessageID: tgMsgID, Message: msg}
-	return h.textService.RunQueuedTurn(context.Background(), h.user, mctx, []UserInput{input}, nil)
+	return h.textService.RunQueuedTurn(ctx, h.user, mctx, []UserInput{input}, nil)
 }
 
 // finalAnswer returns the content of the dialog's last trace event, which must be a
@@ -570,6 +608,10 @@ func (c *fakeLLMClient) Capabilities(modelID string) llm.Capabilities {
 }
 
 func (c *fakeLLMClient) Stream(ctx context.Context, request llm.Request) (llm.Stream, error) {
+	// Like a real provider client, a cancelled request fails before any output.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.requests = append(c.requests, request)

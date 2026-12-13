@@ -70,6 +70,16 @@ type Message struct {
 	Parts      []ContentPart `json:"parts,omitempty"`
 	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
 	ToolResult *ToolResult   `json:"tool_result,omitempty"`
+	// ProviderState holds opaque items the provider returned alongside an assistant
+	// message (e.g. OpenAI encrypted reasoning) that must be sent back on later calls.
+	ProviderState *ProviderState `json:"provider_state,omitempty"`
+}
+
+// ProviderState is provider output replayed verbatim, only to the model that produced
+// it: another model can't read it (encrypted reasoning is model-specific).
+type ProviderState struct {
+	Model string            `json:"model"`
+	Items []json.RawMessage `json:"items"`
 }
 
 type Tool struct {
@@ -80,6 +90,13 @@ type Tool struct {
 	// StatusMessage, if set, is shown to the user while this tool is running (e.g.
 	// "Searching..."). It's local UI metadata, never sent to the provider.
 	StatusMessage string `json:"-"`
+	// ReadsUntrusted marks a tool whose output is untrusted external content (web
+	// pages). Once one runs, the turn is tainted: see WritesMemory.
+	ReadsUntrusted bool `json:"-"`
+	// WritesMemory marks a tool that persists something into later prompts or runs
+	// (memories, facts, reminders). It is refused in a tainted turn, so injected
+	// content can't plant itself; the user can ask again in their next message.
+	WritesMemory bool `json:"-"`
 }
 
 type ToolChoice string
@@ -94,6 +111,9 @@ type Request struct {
 	Messages   []Message
 	Tools      []Tool
 	ToolChoice ToolChoice
+	// CacheKey groups requests sharing a prompt prefix so the provider routes them to
+	// the same prompt cache (OpenAI prompt_cache_key). Empty means unset.
+	CacheKey string
 }
 
 type ToolCall struct {
@@ -155,7 +175,9 @@ type StreamEvent struct {
 	ToolCall  *ToolCall
 	ToolCalls []ToolCall
 	Usage     *Usage
-	Done      bool
+	// ProviderItem is an opaque output item to keep with the message (see ProviderState).
+	ProviderItem json.RawMessage
+	Done         bool
 }
 
 type Capabilities struct {
