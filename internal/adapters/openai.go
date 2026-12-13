@@ -159,7 +159,7 @@ func toOpenAIResponseInput(model string, messages []llm.Message) responses.Respo
 			out = append(out, responses.ResponseInputItemParamOfFunctionCallOutput(msg.ToolResult.CallID, output))
 		case llm.RoleAssistant:
 			if msg.Content != "" || len(msg.ToolCalls) > 0 {
-				out = append(out, reasoningItems(model, msg.ProviderState)...)
+				out = append(out, reasoningItems(model, msg.ProviderItems)...)
 			}
 			if msg.Content != "" {
 				out = append(out, responses.ResponseInputItemParamOfMessage(msg.Content, responses.EasyInputMessageRoleAssistant))
@@ -184,7 +184,7 @@ func toOpenAIResponseInput(model string, messages []llm.Message) responses.Respo
 // for the model that produced them: encrypted reasoning can't be read by another model.
 // The caller emits them only before an output item they belong to, since the API
 // rejects a reasoning item with nothing after it.
-func reasoningItems(model string, state *llm.ProviderState) []responses.ResponseInputItemUnionParam {
+func reasoningItems(model string, state *llm.ProviderItems) []responses.ResponseInputItemUnionParam {
 	if state == nil || state.Model != model {
 		return nil
 	}

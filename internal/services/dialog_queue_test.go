@@ -17,7 +17,7 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 )
 
-// fakeChatHandler stands in for *TextService so the dispatcher's scheduling, coalescing
+// fakeChatHandler stands in for *TurnService so the queue's scheduling, coalescing
 // and cancellation can be driven without an LLM client, memory subsystem or Telegram.
 type fakeChatHandler struct {
 	mu      sync.Mutex
@@ -34,7 +34,7 @@ type fakeTurn struct {
 	tgMsgIDs []int64
 }
 
-func (f *fakeChatHandler) RunQueuedTurn(ctx context.Context, user models.User, mctx TurnContext, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
+func (f *fakeChatHandler) RunChatTurn(ctx context.Context, user models.User, _ TurnRef, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
 	turn := fakeTurn{messages: inputTexts(inputs)}
 	for _, in := range inputs {
 		turn.tgMsgIDs = append(turn.tgMsgIDs, in.TgMessageID)
@@ -48,7 +48,7 @@ func (f *fakeChatHandler) RunQueuedTurn(ctx context.Context, user models.User, m
 	return nil
 }
 
-func (f *fakeChatHandler) Retry(ctx context.Context, user models.User, dialogID, commandMsgID int64) error {
+func (f *fakeChatHandler) RegenerateAnswer(ctx context.Context, user models.User, dialogID, commandMsgID int64) error {
 	f.mu.Lock()
 	f.retries = append(f.retries, commandMsgID)
 	f.mu.Unlock()
@@ -91,12 +91,12 @@ func inputTexts(inputs []UserInput) []string {
 // fakeReminderHandler records the reminder occurrences it is asked to fire.
 type fakeReminderHandler struct {
 	mu       sync.Mutex
-	events   []reminderEventPayload
-	handleFn func(ctx context.Context, ev reminderEventPayload) error
+	events   []reminderJobPayload
+	handleFn func(ctx context.Context, ev reminderJobPayload) error
 }
 
-func (f *fakeReminderHandler) HandleReminderEvent(ctx context.Context, user models.User, payload json.RawMessage) error {
-	var ev reminderEventPayload
+func (f *fakeReminderHandler) HandleReminderJob(ctx context.Context, user models.User, payload json.RawMessage) error {
+	var ev reminderJobPayload
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return err
 	}
@@ -109,13 +109,13 @@ func (f *fakeReminderHandler) HandleReminderEvent(ctx context.Context, user mode
 	return nil
 }
 
-func (f *fakeReminderHandler) handled() []reminderEventPayload {
+func (f *fakeReminderHandler) handled() []reminderJobPayload {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]reminderEventPayload(nil), f.events...)
+	return append([]reminderJobPayload(nil), f.events...)
 }
 
-// timeline records the order in which units of work ran across kinds.
+// timeline records the order in which jobs ran across kinds.
 type timeline struct {
 	mu    sync.Mutex
 	steps []string
@@ -133,18 +133,18 @@ func (tl *timeline) snapshot() []string {
 	return append([]string(nil), tl.steps...)
 }
 
-type turnDispatcherHarness struct {
-	db         *database.DB
-	dispatcher *TurnDispatcher
-	eventRepo  *repositories.DialogEventRepo
-	userRepo   *repositories.UserRepo
-	traceRepo  *repositories.TraceRepo
-	chat       *fakeChatHandler
-	reminders  *fakeReminderHandler
-	user       models.User
+type dialogQueueHarness struct {
+	db        *database.DB
+	queue     *DialogQueue
+	jobRepo   *repositories.DialogJobRepo
+	userRepo  *repositories.UserRepo
+	traceRepo *repositories.TraceRepo
+	chat      *fakeChatHandler
+	reminders *fakeReminderHandler
+	user      models.User
 }
 
-func newTurnDispatcherHarness(t *testing.T) *turnDispatcherHarness {
+func newDialogQueueHarness(t *testing.T) *dialogQueueHarness {
 	t.Helper()
 	db, err := database.NewDB(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -154,15 +154,15 @@ func newTurnDispatcherHarness(t *testing.T) *turnDispatcherHarness {
 		t.Fatal(err)
 	}
 
-	eventRepo := repositories.NewDialogEventRepo(db)
+	jobRepo := repositories.NewDialogJobRepo(db)
 	userRepo := repositories.NewUserRepo(db)
 	traceRepo := repositories.NewTraceRepo(db)
 	chat := &fakeChatHandler{}
 	reminders := &fakeReminderHandler{}
-	dispatcher := NewTurnDispatcher(db, eventRepo, NewTraceStore(traceRepo), chat, reminders, userRepo)
+	queue := NewDialogQueue(db, jobRepo, NewTraceStore(traceRepo), chat, reminders, userRepo)
 	t.Cleanup(func() {
-		if err := dispatcher.Stop(context.Background()); err != nil {
-			t.Logf("stop dispatcher: %v", err)
+		if err := queue.Stop(context.Background()); err != nil {
+			t.Logf("stop queue: %v", err)
 		}
 		if err := db.Close(); err != nil {
 			t.Logf("close db: %v", err)
@@ -173,55 +173,46 @@ func newTurnDispatcherHarness(t *testing.T) *turnDispatcherHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &turnDispatcherHarness{db: db, dispatcher: dispatcher, eventRepo: eventRepo, userRepo: userRepo, traceRepo: traceRepo, chat: chat, reminders: reminders, user: user}
+	return &dialogQueueHarness{db: db, queue: queue, jobRepo: jobRepo, userRepo: userRepo, traceRepo: traceRepo, chat: chat, reminders: reminders, user: user}
 }
 
-func (h *turnDispatcherHarness) submit(t *testing.T, tgMsgID int64, text string) {
+func (h *dialogQueueHarness) submit(t *testing.T, tgMsgID int64, text string) {
 	t.Helper()
-	if err := h.dispatcher.Submit(context.Background(), h.user, testDialogID, tgMsgID, llm.Message{Role: llm.RoleUser, Content: text}); err != nil {
+	if err := h.queue.Submit(context.Background(), h.user, testDialogID, tgMsgID, llm.Message{Role: llm.RoleUser, Content: text}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (h *turnDispatcherHarness) enqueueReminder(t *testing.T, id int64, remindAt time.Time) {
+func (h *dialogQueueHarness) enqueueReminder(t *testing.T, id int64, remindAt time.Time) {
 	t.Helper()
-	ev := reminderEvent(models.Reminder{ID: id, UserID: h.user.Id, DialogID: testDialogID, RemindAt: remindAt})
-	if err := h.dispatcher.Enqueue(context.Background(), ev); err != nil {
+	ev := reminderJob(models.Reminder{ID: id, UserID: h.user.Id, DialogID: testDialogID, RemindAt: remindAt})
+	if err := h.queue.Enqueue(context.Background(), ev); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // insert queues an event without waking the dialog, like a row left behind by a
-// previous process or one the actor is about to find.
-func (h *turnDispatcherHarness) insert(t *testing.T, ev repositories.NewDialogEvent) {
+// previous process or one the worker is about to find.
+func (h *dialogQueueHarness) insert(t *testing.T, ev repositories.NewDialogJob) {
 	t.Helper()
 	ev.UserID, ev.DialogID = h.user.Id, testDialogID
-	if _, err := h.eventRepo.Insert(context.Background(), ev); err != nil {
+	if _, err := h.jobRepo.Insert(context.Background(), ev); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (h *turnDispatcherHarness) pendingCount(t *testing.T) int {
+func (h *dialogQueueHarness) pendingCount(t *testing.T) int {
 	t.Helper()
 	var n int
-	if err := h.db.QueryRow(`SELECT count(*) FROM dialog_events WHERE status = 'pending'`).Scan(&n); err != nil {
+	if err := h.db.QueryRow(`SELECT count(*) FROM dialog_jobs WHERE status = 'pending'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
 }
 
-func (h *turnDispatcherHarness) traceEvents(t *testing.T) []models.TraceEvent {
+func (h *dialogQueueHarness) waitIdle(t *testing.T) {
 	t.Helper()
-	events, err := h.traceRepo.GetAllForDialog(h.user.Id, testDialogID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return events
-}
-
-func (h *turnDispatcherHarness) waitIdle(t *testing.T) {
-	t.Helper()
-	waitUntil(t, 2*time.Second, func() bool { return !h.dispatcher.isActive(h.user.Id, testDialogID) })
+	waitUntil(t, 2*time.Second, func() bool { return !h.queue.isActive(h.user.Id, testDialogID) })
 }
 
 // testDialogID stands in for a Telegram message thread ID in tests that don't care which
@@ -229,7 +220,7 @@ func (h *turnDispatcherHarness) waitIdle(t *testing.T) {
 const testDialogID int64 = 777
 
 // waitUntil polls cond until it's true or the timeout elapses, failing the test on
-// timeout. Used instead of a fixed sleep since exactly how long the dispatcher takes
+// timeout. Used instead of a fixed sleep since exactly how long the queue takes
 // to settle is what these tests are trying not to assume.
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
@@ -271,12 +262,12 @@ func waitStarted(t *testing.T, started <-chan struct{}) {
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
-		t.Fatal("unit of work never started")
+		t.Fatal("job never started")
 	}
 }
 
-func TestTurnDispatcherCoalescesMessagesQueuedWhileATurnIsRunning(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueCoalescesMessagesQueuedWhileATurnIsRunning(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started, release := blockFirstTurn(h.chat)
 
 	h.submit(t, 1, "first")
@@ -295,8 +286,8 @@ func TestTurnDispatcherCoalescesMessagesQueuedWhileATurnIsRunning(t *testing.T) 
 	}
 }
 
-func TestTurnDispatcherFoldsMessagesIntoARunningTurnViaDrain(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueFoldsMessagesIntoARunningTurnViaDrain(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	submitted := make(chan struct{})
 	var drained []string
 	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
@@ -323,8 +314,8 @@ func TestTurnDispatcherFoldsMessagesIntoARunningTurnViaDrain(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherRunsDifferentDialogsConcurrently(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueRunsDifferentDialogsConcurrently(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	user2, err := h.userRepo.Register(1002, "Test2", "", "test2", 5002, true, "test-model")
 	if err != nil {
 		t.Fatal(err)
@@ -339,7 +330,7 @@ func TestTurnDispatcherRunsDifferentDialogsConcurrently(t *testing.T) {
 	}
 
 	h.submit(t, 1, "a")
-	if err := h.dispatcher.Submit(context.Background(), user2, testDialogID, 1, llm.Message{Role: llm.RoleUser, Content: "b"}); err != nil {
+	if err := h.queue.Submit(context.Background(), user2, testDialogID, 1, llm.Message{Role: llm.RoleUser, Content: "b"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -350,12 +341,12 @@ func TestTurnDispatcherRunsDifferentDialogsConcurrently(t *testing.T) {
 	}
 	close(release)
 	waitUntil(t, 2*time.Second, func() bool {
-		return !h.dispatcher.isActive(h.user.Id, testDialogID) && !h.dispatcher.isActive(user2.Id, testDialogID)
+		return !h.queue.isActive(h.user.Id, testDialogID) && !h.queue.isActive(user2.Id, testDialogID)
 	})
 }
 
-func TestTurnDispatcherRunsUnitsInQueueOrderWithoutMixingKinds(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueRunsJobsInQueueOrderWithoutMixingKinds(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	var tl timeline
 	started, release := blockFirstTurn(h.chat)
 	inner := h.chat.turnFn
@@ -367,7 +358,7 @@ func TestTurnDispatcherRunsUnitsInQueueOrderWithoutMixingKinds(t *testing.T) {
 		tl.add("retry")
 		return nil
 	}
-	h.reminders.handleFn = func(ctx context.Context, ev reminderEventPayload) error {
+	h.reminders.handleFn = func(ctx context.Context, ev reminderJobPayload) error {
 		tl.add(fmt.Sprintf("reminder:%d", ev.ReminderID))
 		return nil
 	}
@@ -376,7 +367,7 @@ func TestTurnDispatcherRunsUnitsInQueueOrderWithoutMixingKinds(t *testing.T) {
 	waitStarted(t, started)
 	h.submit(t, 2, "second")
 	// Queued directly: EnqueueRetry refuses while the dialog is busy.
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindRetry, Payload: struct{}{}, TgMessageID: 50})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindRetry, Payload: struct{}{}, TgMessageID: 50})
 	h.submit(t, 3, "third")
 	h.enqueueReminder(t, 42, time.Unix(1_700_000_000, 0))
 	h.submit(t, 4, "fourth")
@@ -391,8 +382,8 @@ func TestTurnDispatcherRunsUnitsInQueueOrderWithoutMixingKinds(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherDrainStopsAtAQueuedRetry(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueDrainStopsAtAQueuedRetry(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	queued := make(chan struct{})
 	var drained []string
 	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
@@ -408,7 +399,7 @@ func TestTurnDispatcherDrainStopsAtAQueuedRetry(t *testing.T) {
 	h.submit(t, 1, "first")
 	waitUntil(t, 2*time.Second, func() bool { return len(h.chat.batches()) == 1 })
 	h.submit(t, 2, "before retry")
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindRetry, Payload: struct{}{}, TgMessageID: 50})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindRetry, Payload: struct{}{}, TgMessageID: 50})
 	h.submit(t, 3, "after retry")
 	close(queued)
 	h.waitIdle(t)
@@ -421,11 +412,11 @@ func TestTurnDispatcherDrainStopsAtAQueuedRetry(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherDuplicateEnqueueWakesAnIdleDialog(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	// A message left pending with no actor running (e.g. the actor exited on a
+func TestDialogQueueDuplicateEnqueueWakesAnIdleDialog(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	// A message left pending with no worker running (e.g. the worker exited on a
 	// database error).
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "left behind"}, TgMessageID: 1})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "left behind"}, TgMessageID: 1})
 
 	// Telegram redelivers the same update: not stored again, but the dialog wakes up.
 	h.submit(t, 1, "left behind")
@@ -435,8 +426,8 @@ func TestTurnDispatcherDuplicateEnqueueWakesAnIdleDialog(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherDoesNotAnswerARedeliveredMessageTwice(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueDoesNotAnswerARedeliveredMessageTwice(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	h.submit(t, 1, "hello")
 	h.waitIdle(t)
 	h.submit(t, 1, "hello") // Telegram delivered the same update again
@@ -447,9 +438,9 @@ func TestTurnDispatcherDoesNotAnswerARedeliveredMessageTwice(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherDiscardsAnUnreadableMessageAndKeepsGoing(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: "not a message object", TgMessageID: 1})
+func TestDialogQueueDiscardsAnUnreadableMessageAndKeepsGoing(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindMessage, Payload: "not a message object", TgMessageID: 1})
 	h.enqueueReminder(t, 3, time.Unix(1_700_000_000, 0))
 	h.waitIdle(t)
 
@@ -461,8 +452,8 @@ func TestTurnDispatcherDiscardsAnUnreadableMessageAndKeepsGoing(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started := make(chan struct{}, 1)
 	var once sync.Once
 	var cause error
@@ -476,10 +467,10 @@ func TestTurnDispatcherCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *tes
 	h.submit(t, 1, "first")
 	waitStarted(t, started)
 	h.submit(t, 2, "second")
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindRetry, Payload: struct{}{}, TgMessageID: 3})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindRetry, Payload: struct{}{}, TgMessageID: 3})
 	h.enqueueReminder(t, 9, time.Unix(1_700_000_000, 0))
 
-	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+	if err := h.queue.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
 		t.Fatal(err)
 	}
 	h.waitIdle(t)
@@ -498,24 +489,24 @@ func TestTurnDispatcherCancelStopsTheTurnDiscardsQueuedChatKeepsReminders(t *tes
 	}
 }
 
-func TestTurnDispatcherCancelWhileTakingAUnitHandsItOverCancelled(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	key := conversationKey{userID: h.user.Id, dialogID: testDialogID}
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "taken"}, TgMessageID: 1})
+func TestDialogQueueCancelWhileClaimingAJobHandsItOverCancelled(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	key := dialogKey{userID: h.user.Id, dialogID: testDialogID}
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "taken"}, TgMessageID: 1})
 
-	// The worker created the unit's context and took the batch out of the queue; /cancel
-	// arrives before the unit starts, after its discard can no longer reach the batch.
+	// The worker created the job's context and took the batch out of the queue; /cancel
+	// arrives before the job starts, after its discard can no longer reach the batch.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	s := &dialogState{cancel: cancel}
-	h.dispatcher.mu.Lock()
-	h.dispatcher.active[key] = s
-	h.dispatcher.mu.Unlock()
-	work, err := h.dispatcher.next(context.Background(), key)
-	if err != nil || work == nil {
-		t.Fatalf("expected a unit, got %v %v", work, err)
+	s := &dialogWorker{cancel: cancel}
+	h.queue.mu.Lock()
+	h.queue.active[key] = s
+	h.queue.mu.Unlock()
+	job, err := h.queue.next(context.Background(), key)
+	if err != nil || job == nil {
+		t.Fatalf("expected a job, got %v %v", job, err)
 	}
-	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+	if err := h.queue.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
 		t.Fatal(err)
 	}
 	var cause error
@@ -523,36 +514,36 @@ func TestTurnDispatcherCancelWhileTakingAUnitHandsItOverCancelled(t *testing.T) 
 		cause = context.Cause(ctx)
 		return ctx.Err()
 	}
-	h.dispatcher.handle(ctx, key, s, h.user, work)
+	h.queue.runJob(ctx, key, s, h.user, job)
 
-	// The chat handler gets the unit with a context already cancelled by the user, so it
+	// The chat handler gets the job with a context already cancelled by the user, so it
 	// stops at its first step and records the interruption itself.
 	if !errors.Is(cause, errUserCancelled) {
-		t.Fatalf("expected the unit handed over already cancelled by the user, got cause %v", cause)
+		t.Fatalf("expected the job handed over already cancelled by the user, got cause %v", cause)
 	}
 }
 
-func TestTurnDispatcherCancelWhileTakingAReminderStillRunsIt(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	key := conversationKey{userID: h.user.Id, dialogID: testDialogID}
-	h.insert(t, reminderEvent(models.Reminder{ID: 5, RemindAt: time.Unix(100, 0)}))
+func TestDialogQueueCancelWhileClaimingAReminderStillRunsIt(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	key := dialogKey{userID: h.user.Id, dialogID: testDialogID}
+	h.insert(t, reminderJob(models.Reminder{ID: 5, RemindAt: time.Unix(100, 0)}))
 
 	ctx, cancel := context.WithCancelCause(context.Background())
-	s := &dialogState{cancel: cancel}
-	work, err := h.dispatcher.next(context.Background(), key)
-	if err != nil || work == nil {
-		t.Fatalf("expected a unit, got %v %v", work, err)
+	s := &dialogWorker{cancel: cancel}
+	job, err := h.queue.next(context.Background(), key)
+	if err != nil || job == nil {
+		t.Fatalf("expected a job, got %v %v", job, err)
 	}
 	cancel(errUserCancelled)
-	h.dispatcher.handle(ctx, key, s, h.user, work)
+	h.queue.runJob(ctx, key, s, h.user, job)
 
 	if ev := h.reminders.handled(); len(ev) != 1 {
 		t.Fatalf("expected the reminder to run despite /cancel, got %#v", ev)
 	}
 }
 
-func TestTurnDispatcherEnqueueDuringStopIsSafe(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueEnqueueDuringStopIsSafe(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	// Updates keep arriving while the process shuts down: starting a worker must never
 	// race Stop's wait (wg.Add during wg.Wait), and late events stay queued.
 	var wg sync.WaitGroup
@@ -563,7 +554,7 @@ func TestTurnDispatcherEnqueueDuringStopIsSafe(t *testing.T) {
 			h.submit(t, int64(i), fmt.Sprint(i))
 		}
 	}()
-	if err := h.dispatcher.Stop(context.Background()); err != nil {
+	if err := h.queue.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	wg.Wait()
@@ -577,12 +568,12 @@ func TestTurnDispatcherEnqueueDuringStopIsSafe(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherCancelLeavesARunningReminderAlone(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueCancelLeavesARunningReminderAlone(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var cancelled atomic.Bool
-	h.reminders.handleFn = func(ctx context.Context, ev reminderEventPayload) error {
+	h.reminders.handleFn = func(ctx context.Context, ev reminderJobPayload) error {
 		started <- struct{}{}
 		select {
 		case <-release:
@@ -594,7 +585,7 @@ func TestTurnDispatcherCancelLeavesARunningReminderAlone(t *testing.T) {
 
 	h.enqueueReminder(t, 4, time.Unix(1_700_000_000, 0))
 	waitStarted(t, started)
-	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+	if err := h.queue.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -605,12 +596,12 @@ func TestTurnDispatcherCancelLeavesARunningReminderAlone(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherCancelWhileIdleDoesNotDropLaterMessages(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueCancelWhileIdleDoesNotDropLaterMessages(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	h.submit(t, 1, "before")
 	h.waitIdle(t)
 
-	if err := h.dispatcher.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
+	if err := h.queue.CancelDialog(context.Background(), h.user.Id, testDialogID); err != nil {
 		t.Fatal(err)
 	}
 	h.submit(t, 2, "after")
@@ -621,8 +612,8 @@ func TestTurnDispatcherCancelWhileIdleDoesNotDropLaterMessages(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherKeepsProcessingAfterAFailedTurn(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueKeepsProcessingAfterAFailedTurn(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started, release := blockFirstTurn(h.chat)
 	inner := h.chat.turnFn
 	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
@@ -646,19 +637,19 @@ func TestTurnDispatcherKeepsProcessingAfterAFailedTurn(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherRefusesRetryWhileBusy(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueRefusesRetryWhileBusy(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started, release := blockFirstTurn(h.chat)
 
 	h.submit(t, 1, "question")
 	waitStarted(t, started)
-	if err := h.dispatcher.EnqueueRetry(context.Background(), h.user, testDialogID, 2); !errors.Is(err, ErrDialogBusy) {
+	if err := h.queue.EnqueueRetry(context.Background(), h.user, testDialogID, 2); !errors.Is(err, ErrDialogBusy) {
 		t.Fatalf("expected /retry refused while the answer is being generated, got %v", err)
 	}
 	release()
 	h.waitIdle(t)
 
-	if err := h.dispatcher.EnqueueRetry(context.Background(), h.user, testDialogID, 3); err != nil {
+	if err := h.queue.EnqueueRetry(context.Background(), h.user, testDialogID, 3); err != nil {
 		t.Fatal(err)
 	}
 	h.waitIdle(t)
@@ -667,18 +658,18 @@ func TestTurnDispatcherRefusesRetryWhileBusy(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherStartResumesQueuedDialogsAndDropsStaleOnes(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "stale"}, TgMessageID: 1})
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindRetry, Payload: struct{}{}, TgMessageID: 4})
-	h.insert(t, repositories.NewDialogEvent{Kind: repositories.DialogEventKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "fresh"}, TgMessageID: 2})
-	h.insert(t, reminderEvent(models.Reminder{ID: 3, RemindAt: time.Unix(100, 0)}))
-	staleAt := time.Now().Add(-staleEventAge - time.Hour).Unix()
-	if _, err := h.db.Exec(`UPDATE dialog_events SET created_at = ? WHERE tg_message_id IN (1, 4) OR kind = 'reminder'`, staleAt); err != nil {
+func TestDialogQueueStartResumesQueuedDialogsAndDropsStaleOnes(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "stale"}, TgMessageID: 1})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindRetry, Payload: struct{}{}, TgMessageID: 4})
+	h.insert(t, repositories.NewDialogJob{Kind: repositories.JobKindMessage, Payload: llm.Message{Role: llm.RoleUser, Content: "fresh"}, TgMessageID: 2})
+	h.insert(t, reminderJob(models.Reminder{ID: 3, RemindAt: time.Unix(100, 0)}))
+	staleAt := time.Now().Add(-staleJobAge - time.Hour).Unix()
+	if _, err := h.db.Exec(`UPDATE dialog_jobs SET created_at = ? WHERE tg_message_id IN (1, 4) OR kind = 'reminder'`, staleAt); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := h.dispatcher.Start(context.Background()); err != nil {
+	if err := h.queue.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	h.waitIdle(t)
@@ -698,8 +689,8 @@ func TestTurnDispatcherStartResumesQueuedDialogsAndDropsStaleOnes(t *testing.T) 
 	}
 }
 
-func TestTurnDispatcherAnswersAMessageQueuedBeforeTheUpgrade(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueAnswersAMessageQueuedBeforeTheUpgrade(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	// A message the old queue held when the new version was deployed.
 	for _, stmt := range []string{
 		`CREATE TABLE pending_user_inputs (
@@ -718,7 +709,7 @@ func TestTurnDispatcherAnswersAMessageQueuedBeforeTheUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := h.dispatcher.Start(context.Background()); err != nil {
+	if err := h.queue.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	h.waitIdle(t)
@@ -729,8 +720,8 @@ func TestTurnDispatcherAnswersAMessageQueuedBeforeTheUpgrade(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherStopLetsTheRunningTurnFinish(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueStopLetsTheRunningTurnFinish(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started, release := blockFirstTurn(h.chat)
 	var cancelled atomic.Bool
 	inner := h.chat.turnFn
@@ -750,7 +741,7 @@ func TestTurnDispatcherStopLetsTheRunningTurnFinish(t *testing.T) {
 	go func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		stopped <- h.dispatcher.Stop(stopCtx)
+		stopped <- h.queue.Stop(stopCtx)
 	}()
 	time.Sleep(20 * time.Millisecond)
 	release()
@@ -762,7 +753,7 @@ func TestTurnDispatcherStopLetsTheRunningTurnFinish(t *testing.T) {
 		t.Fatal("expected the in-flight turn to finish, not be cancelled")
 	}
 	if got := h.chat.batches(); len(got) != 1 {
-		t.Fatalf("expected no new unit started during shutdown, got %v", got)
+		t.Fatalf("expected no new job started during shutdown, got %v", got)
 	}
 	if n := h.pendingCount(t); n != 1 {
 		t.Fatalf("expected the queued message kept for the next start, got %d pending", n)
@@ -778,8 +769,8 @@ func TestTurnDispatcherStopLetsTheRunningTurnFinish(t *testing.T) {
 	}
 }
 
-func TestTurnDispatcherStopCancelsWorkThatOutlivesTheTimeout(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
+func TestDialogQueueStopCancelsWorkThatOutlivesTheTimeout(t *testing.T) {
+	h := newDialogQueueHarness(t)
 	started := make(chan struct{}, 1)
 	h.chat.turnFn = func(ctx context.Context, inputs []UserInput, drain func(context.Context) ([]UserInput, error)) error {
 		started <- struct{}{}
@@ -792,14 +783,14 @@ func TestTurnDispatcherStopCancelsWorkThatOutlivesTheTimeout(t *testing.T) {
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if err := h.dispatcher.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := h.queue.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected Stop to cancel the turn after its timeout, got %v", err)
 	}
 }
 
-func TestTurnDispatcherAnswersEveryMessageWhenEnqueueRacesActorExit(t *testing.T) {
-	h := newTurnDispatcherHarness(t)
-	// Each Submit can land while the previous actor is deciding to exit; every message
+func TestDialogQueueAnswersEveryMessageWhenEnqueueRacesWorkerExit(t *testing.T) {
+	h := newDialogQueueHarness(t)
+	// Each Submit can land while the previous worker is deciding to exit; every message
 	// must still be answered (the lost-wakeup case).
 	const n = 200
 	for i := 1; i <= n; i++ {

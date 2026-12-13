@@ -21,7 +21,7 @@ type TopicEditor interface {
 // message matters for vague first messages ("hey", a bare image) where the real topic
 // only becomes clear once the assistant responds. It only ever acts on a dialog's very
 // first turn (see TraceStore.IsFirstTurn) and is only attached to the chat Runner (see
-// NewTextService) since a scheduled action's dialog already exists by definition and the
+// NewTurnService) since a scheduled action's dialog already exists by definition and the
 // General topic (dialogID 0) isn't a renameable forum topic at all.
 type TopicNamingPlugin struct {
 	trace  *TraceStore

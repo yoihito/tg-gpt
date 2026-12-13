@@ -9,7 +9,7 @@ import (
 )
 
 // Plugin is cross-cutting behavior attached to a Runner at construction time (not to a
-// Definition) — it observes/mutates a turn through whichever optional hook interfaces
+// Agent) — it observes/mutates a turn through whichever optional hook interfaces
 // below it implements. A Plugin should be stateless with respect to any single turn,
 // deriving everything it needs from the RunContext passed to each hook.
 type Plugin interface {
@@ -18,7 +18,7 @@ type Plugin interface {
 
 // BeforeTurnHook runs once, before the first model call, with rc.History already seeded
 // with a default [system prompt, current inputs] history. A plugin can replace rc.History
-// entirely (e.g. MemoryPlugin builds a richer history from retrieved memory + past trace).
+// entirely (e.g. HistoryPlugin builds a richer history from retrieved memory + past trace).
 type BeforeTurnHook interface {
 	BeforeTurn(ctx context.Context, rc *RunContext) error
 }
@@ -49,7 +49,7 @@ type AfterToolCallHook interface {
 
 // AfterTurnHook runs once, after the turn's final response is ready. It cannot abort
 // the turn (the response is already decided) so it has no error return; a plugin that
-// needs to do slow work here should do it in its own goroutine, as MemoryPlugin does.
+// needs to do slow work here should do it in its own goroutine, as HistoryPlugin does.
 type AfterTurnHook interface {
 	AfterTurn(ctx context.Context, rc *RunContext, finalResponse string)
 }
@@ -58,7 +58,7 @@ type AfterTurnHook interface {
 // advancing History/Inputs between iterations; plugins read and write it from their hooks.
 type RunContext struct {
 	User         models.User
-	TurnCtx      TurnContext
+	TurnCtx      TurnRef
 	Model        string
 	Inputs       []UserInput
 	History      []llm.Message

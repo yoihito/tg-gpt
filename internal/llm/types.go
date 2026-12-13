@@ -70,14 +70,14 @@ type Message struct {
 	Parts      []ContentPart `json:"parts,omitempty"`
 	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
 	ToolResult *ToolResult   `json:"tool_result,omitempty"`
-	// ProviderState holds opaque items the provider returned alongside an assistant
+	// ProviderItems holds opaque items the provider returned alongside an assistant
 	// message (e.g. OpenAI encrypted reasoning) that must be sent back on later calls.
-	ProviderState *ProviderState `json:"provider_state,omitempty"`
+	ProviderItems *ProviderItems `json:"provider_state,omitempty"`
 }
 
-// ProviderState is provider output replayed verbatim, only to the model that produced
+// ProviderItems is provider output replayed verbatim, only to the model that produced
 // it: another model can't read it (encrypted reasoning is model-specific).
-type ProviderState struct {
+type ProviderItems struct {
 	Model string            `json:"model"`
 	Items []json.RawMessage `json:"items"`
 }
@@ -91,12 +91,12 @@ type Tool struct {
 	// "Searching..."). It's local UI metadata, never sent to the provider.
 	StatusMessage string `json:"-"`
 	// ReadsUntrusted marks a tool whose output is untrusted external content (web
-	// pages). Once one runs, the turn is tainted: see WritesMemory.
+	// pages). Once one runs, the turn is tainted: see PersistsState.
 	ReadsUntrusted bool `json:"-"`
-	// WritesMemory marks a tool that persists something into later prompts or runs
+	// PersistsState marks a tool that persists something into later prompts or runs
 	// (memories, facts, reminders). It is refused in a tainted turn, so injected
 	// content can't plant itself; the user can ask again in their next message.
-	WritesMemory bool `json:"-"`
+	PersistsState bool `json:"-"`
 }
 
 type ToolChoice string
@@ -175,7 +175,7 @@ type StreamEvent struct {
 	ToolCall  *ToolCall
 	ToolCalls []ToolCall
 	Usage     *Usage
-	// ProviderItem is an opaque output item to keep with the message (see ProviderState).
+	// ProviderItem is an opaque output item to keep with the message (see ProviderItems).
 	ProviderItem json.RawMessage
 	Done         bool
 }

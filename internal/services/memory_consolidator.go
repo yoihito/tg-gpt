@@ -50,7 +50,7 @@ func NewMemoryConsolidator(
 
 // EndTurn runs extraction + promotion gate. Designed to be called in a goroutine after
 // the response has been streamed; failures are logged but never returned.
-func (c *MemoryConsolidator) EndTurn(ctx context.Context, mctx TurnContext, userMsg, assistantMsg string) {
+func (c *MemoryConsolidator) EndTurn(ctx context.Context, turn TurnRef, userMsg, assistantMsg string) {
 	if userMsg == "" && assistantMsg == "" {
 		return
 	}
@@ -63,7 +63,7 @@ func (c *MemoryConsolidator) EndTurn(ctx context.Context, mctx TurnContext, user
 		return
 	}
 	for _, cand := range candidates {
-		if err := c.promote(ctx, mctx, cand); err != nil {
+		if err := c.promote(ctx, turn, cand); err != nil {
 			slog.WarnContext(ctx, "promotion failed", "error", err, "type", cand.Type)
 		}
 	}
@@ -72,11 +72,11 @@ func (c *MemoryConsolidator) EndTurn(ctx context.Context, mctx TurnContext, user
 // PromoteExplicit runs the promotion gate for a caller-provided candidate (e.g. the
 // LLM explicitly invoking save_memory or save_fact). The gate still enforces dedup,
 // but confidence defaults to 1.0 when unset.
-func (c *MemoryConsolidator) PromoteExplicit(ctx context.Context, mctx TurnContext, cand Candidate) error {
+func (c *MemoryConsolidator) PromoteExplicit(ctx context.Context, turn TurnRef, cand Candidate) error {
 	if cand.Confidence == 0 {
 		cand.Confidence = 1.0
 	}
-	return c.promote(ctx, mctx, cand)
+	return c.promote(ctx, turn, cand)
 }
 
 // RevokeFactsBySubject marks all active facts for (user, subject) as revoked.
@@ -84,7 +84,7 @@ func (c *MemoryConsolidator) RevokeFactsBySubject(userID int64, subject string) 
 	return c.facts.MarkRevokedBySubject(userID, subject)
 }
 
-func (c *MemoryConsolidator) promote(ctx context.Context, mctx TurnContext, cand Candidate) error {
+func (c *MemoryConsolidator) promote(ctx context.Context, turn TurnRef, cand Candidate) error {
 	switch cand.Type {
 	case CandidatePreference:
 		if cand.Confidence < c.cfg.PrefConfidenceMin || cand.Key == "" || cand.Value == "" {
@@ -95,9 +95,9 @@ func (c *MemoryConsolidator) promote(ctx context.Context, mctx TurnContext, cand
 				"key", cand.Key, "value", cand.Value, "error", err)
 			return nil
 		}
-		traceID := mctx.UserTraceID
+		traceID := turn.FirstUserMsgID
 		return c.prefs.Upsert(repositories.UpsertPreferenceInput{
-			UserID:        mctx.UserID,
+			UserID:        turn.UserID,
 			Key:           cand.Key,
 			Value:         cand.Value,
 			Source:        models.PreferenceSourceInferred,
@@ -109,7 +109,7 @@ func (c *MemoryConsolidator) promote(ctx context.Context, mctx TurnContext, cand
 			return nil
 		}
 		hash := contentHash(cand.Content)
-		if existing, err := c.facts.GetByContentHash(mctx.UserID, hash); err != nil {
+		if existing, err := c.facts.GetByContentHash(turn.UserID, hash); err != nil {
 			return fmt.Errorf("hash lookup: %w", err)
 		} else if existing != nil {
 			return nil
@@ -120,7 +120,7 @@ func (c *MemoryConsolidator) promote(ctx context.Context, mctx TurnContext, cand
 			return fmt.Errorf("embed fact: %w", err)
 		}
 
-		sameSubject, err := c.facts.ListActiveBySubject(mctx.UserID, cand.Subject)
+		sameSubject, err := c.facts.ListActiveBySubject(turn.UserID, cand.Subject)
 		if err != nil {
 			return fmt.Errorf("list same subject: %w", err)
 		}
@@ -134,13 +134,13 @@ func (c *MemoryConsolidator) promote(ctx context.Context, mctx TurnContext, cand
 		}
 
 		_, err = c.facts.Insert(repositories.InsertFactInput{
-			UserID:         mctx.UserID,
+			UserID:         turn.UserID,
 			Subject:        cand.Subject,
 			Content:        cand.Content,
 			ContentHash:    hash,
 			Confidence:     cand.Confidence,
 			Status:         models.FactStatusActive,
-			SourceTraceID:  mctx.UserTraceID,
+			SourceTraceID:  turn.FirstUserMsgID,
 			Embedding:      emb,
 			EmbeddingModel: c.embedder.Model(),
 		})

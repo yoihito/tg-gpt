@@ -64,7 +64,7 @@ func main() {
 	factRepo := repositories.NewFactRepo(db)
 	episodeRepo := repositories.NewEpisodeRepo(db)
 	reminderRepo := repositories.NewReminderRepo(db)
-	dialogEventRepo := repositories.NewDialogEventRepo(db)
+	dialogJobRepo := repositories.NewDialogJobRepo(db)
 
 	allowedUserIDsStr := os.Getenv("ALLOWED_USER_ID")
 	allowedUserIDs := make([]int64, 0)
@@ -112,8 +112,8 @@ func main() {
 		traceRepo, episodeRepo, summarizer, embedder,
 		services.EpisodeConfig{MinTurns: appConfig.Memory.Episode.MinTurns},
 	)
-	memoryPlugin := services.NewMemoryPlugin(traceStore, retriever)
-	consolidationPlugin := services.NewConsolidationPlugin(consolidator)
+	historyPlugin := services.NewHistoryPlugin(traceStore, retriever)
+	memoryExtractionPlugin := services.NewMemoryExtractionPlugin(consolidator)
 	topicNamer := services.NewTopicNamer(llmClientProxy.OpenaiClient, appConfig.Memory.Extractor.Model)
 
 	memoryService := services.NewMemoryService(prefRepo, consolidator, episodeStore)
@@ -133,27 +133,27 @@ func main() {
 
 	reminderTools := services.NewReminderTools(reminderRepo, prefRepo)
 	webSearchService := services.NewWebSearchService(os.Getenv("TAVILY_API_KEY"))
-	textService := services.NewTextService(services.TextServiceDeps{
-		Client:              llmClientProxy,
-		UsersRepo:           userRepo,
-		MemoryService:       memoryService,
-		Trace:               traceStore,
-		Episodes:            episodeStore,
-		MemoryPlugin:        memoryPlugin,
-		ConsolidationPlugin: consolidationPlugin,
-		TopicNamingPlugin:   topicNamingPlugin,
-		Compactor:           windowCompactor,
-		ReminderTools:       reminderTools,
-		WebSearchService:    webSearchService,
-		DefaultModel:        appConfig.DefaultModel.ModelId,
-		Replies:             telegram_utils.NewStreamerFactory(b),
+	turnService := services.NewTurnService(services.TurnServiceDeps{
+		Client:                 llmClientProxy,
+		UsersRepo:              userRepo,
+		MemoryService:          memoryService,
+		Trace:                  traceStore,
+		Episodes:               episodeStore,
+		HistoryPlugin:          historyPlugin,
+		MemoryExtractionPlugin: memoryExtractionPlugin,
+		TopicNamingPlugin:      topicNamingPlugin,
+		Compactor:              windowCompactor,
+		ReminderTools:          reminderTools,
+		WebSearchService:       webSearchService,
+		DefaultModel:           appConfig.DefaultModel.ModelId,
+		Replies:                telegram_utils.NewStreamerFactory(b),
 	})
 	voiceService := &services.VoiceService{
 		Client: llmClientProxy.OpenaiClient,
 	}
-	reminderFirer := services.NewReminderFirer(reminderRepo, userRepo, prefRepo, traceStore, b, textService)
-	turnDispatcher := services.NewTurnDispatcher(db, dialogEventRepo, traceStore, textService, reminderFirer, userRepo)
-	reminderScheduler := services.NewReminderScheduler(reminderRepo, turnDispatcher)
+	reminderFirer := services.NewReminderFirer(reminderRepo, userRepo, prefRepo, traceStore, b, turnService)
+	dialogQueue := services.NewDialogQueue(db, dialogJobRepo, traceStore, turnService, reminderFirer, userRepo)
+	reminderPoller := services.NewReminderPoller(reminderRepo, dialogQueue)
 
 	b.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
 		return func(c tele.Context) error {
@@ -178,7 +178,7 @@ func main() {
 	tgbot.RegisterHandlers(
 		b,
 		voiceService,
-		turnDispatcher,
+		dialogQueue,
 		userRepo,
 		episodeStore,
 		llmClientProxy,
@@ -193,24 +193,24 @@ func main() {
 
 	// Started before the scheduler, stopped after it (defers run in reverse), so the
 	// scheduler never queues reminders on a stopped dispatcher.
-	if err := turnDispatcher.Start(ctx); err != nil {
+	if err := dialogQueue.Start(ctx); err != nil {
 		slog.ErrorContext(ctx, "Error starting turn dispatcher", "error", err)
 		return
 	}
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		if err := turnDispatcher.Stop(stopCtx); err != nil {
+		if err := dialogQueue.Stop(stopCtx); err != nil {
 			slog.ErrorContext(ctx, "Error stopping turn dispatcher", "error", err)
 		}
 	}()
 
-	if err := reminderScheduler.StartScheduler(sigCtx); err != nil {
+	if err := reminderPoller.Start(sigCtx); err != nil {
 		slog.ErrorContext(ctx, "Error starting reminder scheduler", "error", err)
 		return
 	}
 	defer func() {
-		if err := reminderScheduler.StopScheduler(ctx); err != nil {
+		if err := reminderPoller.Stop(ctx); err != nil {
 			slog.ErrorContext(ctx, "Error stopping reminder scheduler", "error", err)
 		}
 	}()

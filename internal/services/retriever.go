@@ -70,22 +70,22 @@ type RetrievedMemory struct {
 // Retrieve performs scoped retrieval for the given query: all preferences, the live
 // trace window (whatever WindowCompactor hasn't folded into a rolling summary yet),
 // and top-K facts/episodes (hybrid FTS5 + cosine via RRF).
-func (r *Retriever) Retrieve(ctx context.Context, mctx TurnContext, query string) (RetrievedMemory, error) {
+func (r *Retriever) Retrieve(ctx context.Context, turn TurnRef, query string) (RetrievedMemory, error) {
 	var out RetrievedMemory
 
-	prefs, err := r.prefs.GetAll(mctx.UserID)
+	prefs, err := r.prefs.GetAll(turn.UserID)
 	if err != nil {
 		return out, fmt.Errorf("get preferences: %w", err)
 	}
 	out.Preferences = prefs
 
-	windowStart, rollingSummary, err := r.trace.GetCompactionState(mctx.UserID, mctx.DialogID)
+	windowStart, rollingSummary, err := r.trace.GetCompactionState(turn.UserID, turn.DialogID)
 	if err != nil {
 		return out, fmt.Errorf("get compaction state: %w", err)
 	}
 	out.RollingSummary = rollingSummary
 
-	recent, err := r.trace.GetEventsFrom(mctx.UserID, mctx.DialogID, windowStart)
+	recent, err := r.trace.GetEventsFrom(turn.UserID, turn.DialogID, windowStart)
 	if err != nil {
 		return out, fmt.Errorf("get recent trace: %w", err)
 	}
@@ -95,13 +95,13 @@ func (r *Retriever) Retrieve(ctx context.Context, mctx TurnContext, query string
 	// once here rather than once per kind, since it's a real network round-trip.
 	queryEmb, hasQueryEmb := r.embedQuery(ctx, query)
 
-	if facts, err := r.retrieveFacts(ctx, mctx.UserID, query, queryEmb, hasQueryEmb); err != nil {
+	if facts, err := r.retrieveFacts(ctx, turn.UserID, query, queryEmb, hasQueryEmb); err != nil {
 		slog.WarnContext(ctx, "fact retrieval failed; continuing without facts", "error", err)
 	} else {
 		out.Facts = facts
 	}
 
-	if eps, err := r.retrieveEpisodes(ctx, mctx.UserID, query, queryEmb, hasQueryEmb); err != nil {
+	if eps, err := r.retrieveEpisodes(ctx, turn.UserID, query, queryEmb, hasQueryEmb); err != nil {
 		slog.WarnContext(ctx, "episode retrieval failed; continuing without episodes", "error", err)
 	} else {
 		out.Episodes = eps
@@ -297,8 +297,8 @@ func (r *Retriever) AssemblePrompt(systemHeader string, retrieved RetrievedMemor
 
 // AppendRetrievalContext appends facts/episodes as a trailing message, if there are any.
 // These come from a per-query semantic search, so they differ on nearly every turn.
-// Placing them after everything else — including the current turn's own input, appended
-// separately via appendMissingCurrentInputs — keeps that volatility from invalidating a
+// Placing them after everything else — including the current turn's own input, which is
+// already in the trace by the time the prompt is built — keeps that volatility from invalidating a
 // cached prefix of the (usually much larger, and often unchanged) system+trace history
 // before them.
 func (r *Retriever) AppendRetrievalContext(history []llm.Message, retrieved RetrievedMemory) []llm.Message {
@@ -403,7 +403,7 @@ func traceEventToMessage(e models.TraceEvent) (llm.Message, bool) {
 			Role:          llm.RoleAssistant,
 			Content:       p.Content,
 			ToolCalls:     p.ToolCalls,
-			ProviderState: p.ProviderState,
+			ProviderItems: p.ProviderItems,
 		}, true
 	case models.EventTypeToolResult:
 		var p models.ToolResultPayload

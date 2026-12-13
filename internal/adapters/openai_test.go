@@ -156,7 +156,7 @@ func TestOpenAIResponseInputReplaysReasoningOnlyToTheModelThatMadeIt(t *testing.
 		{
 			Role:          llm.RoleAssistant,
 			ToolCalls:     []llm.ToolCall{{ID: "call_1", Name: "web_search", Arguments: "{}"}},
-			ProviderState: &llm.ProviderState{Model: "gpt-a", Items: []json.RawMessage{reasoning}},
+			ProviderItems: &llm.ProviderItems{Model: "gpt-a", Items: []json.RawMessage{reasoning}},
 		},
 		{Role: llm.RoleTool, ToolResult: &llm.ToolResult{CallID: "call_1", Name: "web_search", Output: "r"}},
 	}

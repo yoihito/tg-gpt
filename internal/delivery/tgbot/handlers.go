@@ -20,14 +20,14 @@ import (
 func RegisterHandlers(
 	bot *tele.Bot,
 	voiceService *services.VoiceService,
-	turnDispatcher *services.TurnDispatcher,
+	dialogQueue *services.DialogQueue,
 	userRepo *repositories.UserRepo,
 	episodeStore *services.EpisodeStore,
 	llmClientProxy *services.LLMClientProxy,
 ) {
 	handler := NewBotHandler(
 		voiceService,
-		turnDispatcher,
+		dialogQueue,
 		userRepo,
 		episodeStore,
 		llmClientProxy,
@@ -37,7 +37,7 @@ func RegisterHandlers(
 		user := c.Get("user").(models.User)
 		handler.photoAlbums.cancel(user.Id, c.Chat().ID, c.Message().ThreadID)
 		dialogID := int64(c.Message().ThreadID)
-		return turnDispatcher.CancelDialog(c.Get("requestContext").(context.Context), user.Id, dialogID)
+		return dialogQueue.CancelDialog(c.Get("requestContext").(context.Context), user.Id, dialogID)
 	})
 
 	protected := bot.Group()
@@ -57,7 +57,7 @@ func RegisterHandlers(
 type BotHandler struct {
 	photoAlbums    *photoAlbumCollector
 	voiceService   *services.VoiceService
-	dispatcher     *services.TurnDispatcher
+	queue          *services.DialogQueue
 	userRepo       *repositories.UserRepo
 	episodeStore   *services.EpisodeStore
 	llmClientProxy *services.LLMClientProxy
@@ -65,7 +65,7 @@ type BotHandler struct {
 
 func NewBotHandler(
 	voiceService *services.VoiceService,
-	turnDispatcher *services.TurnDispatcher,
+	dialogQueue *services.DialogQueue,
 	userRepo *repositories.UserRepo,
 	episodeStore *services.EpisodeStore,
 	llmClientProxy *services.LLMClientProxy,
@@ -73,7 +73,7 @@ func NewBotHandler(
 	return &BotHandler{
 		photoAlbums:    newPhotoAlbumCollector(time.Second),
 		voiceService:   voiceService,
-		dispatcher:     turnDispatcher,
+		queue:          dialogQueue,
 		userRepo:       userRepo,
 		episodeStore:   episodeStore,
 		llmClientProxy: llmClientProxy,
@@ -89,7 +89,7 @@ func (h *BotHandler) HandleText(c tele.Context) error {
 	if err != nil {
 		return err
 	}
-	err = h.dispatcher.Submit(
+	err = h.queue.Submit(
 		ctx,
 		user,
 		int64(c.Message().ThreadID),
@@ -129,7 +129,7 @@ func (h *BotHandler) HandleVoice(c tele.Context) error {
 		return err
 	}
 
-	return h.dispatcher.Submit(
+	return h.queue.Submit(
 		ctx,
 		user,
 		int64(c.Message().ThreadID),
@@ -182,7 +182,7 @@ func (h *BotHandler) submitPhotos(ctx context.Context, user models.User, photos 
 	if err := c.Notify(tele.Typing); err != nil {
 		return err
 	}
-	return h.dispatcher.Submit(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID),
+	return h.queue.Submit(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID),
 		llmVisionMessage(strings.Join(captions, "\n\n"), imageURLs...))
 }
 
@@ -196,7 +196,7 @@ func (h *BotHandler) RetryLastMessage(c tele.Context) error {
 	// The dialog's worker keeps the last exchange's messages, tool calls and tool results,
 	// and replaces only its final answer, replying to the original message.
 	user := c.Get("user").(models.User)
-	err := h.dispatcher.EnqueueRetry(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID))
+	err := h.queue.EnqueueRetry(ctx, user, int64(c.Message().ThreadID), int64(c.Message().ID))
 	if errors.Is(err, services.ErrDialogBusy) {
 		return c.Send("Cannot retry while a response is being generated. Use /cancel first.")
 	}

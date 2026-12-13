@@ -14,8 +14,8 @@ import (
 )
 
 // reminderTestRepos wires just the sqlite-backed repos the reminder modules need,
-// without the rest of TextService's dependency graph — the tool-call and scheduler
-// halves are tested through their own public interfaces, not through TextService.
+// without the rest of TurnService's dependency graph — the tool-call and scheduler
+// halves are tested through their own public interfaces, not through TurnService.
 type reminderTestRepos struct {
 	db           *database.DB
 	reminderRepo *repositories.ReminderRepo

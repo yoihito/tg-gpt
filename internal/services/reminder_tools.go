@@ -19,7 +19,7 @@ import (
 const isoLocalLayout = "2006-01-02T15:04:05"
 
 // ReminderTools exposes reminder management (create/list/cancel) as LLM tool calls. It
-// owns no scheduling or delivery — see ReminderScheduler for firing reminders once due.
+// owns no scheduling or delivery — see ReminderPoller for firing reminders once due.
 type ReminderTools struct {
 	reminderRepo *repositories.ReminderRepo
 	prefRepo     *repositories.PreferenceRepo
@@ -40,9 +40,9 @@ func NewReminderTools(
 func (s *ReminderTools) GetReminderTools() []llm.Tool {
 	return []llm.Tool{
 		{
-			Name:         "create_one_shot_reminder",
-			WritesMemory: true,
-			Description:  "Create a single, non-repeating reminder. Use this whenever the user wants to be reminded exactly once.",
+			Name:          "create_one_shot_reminder",
+			PersistsState: true,
+			Description:   "Create a single, non-repeating reminder. Use this whenever the user wants to be reminded exactly once.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -72,9 +72,9 @@ func (s *ReminderTools) GetReminderTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "create_recurring_reminder",
-			WritesMemory: true,
-			Description:  "Create a reminder that repeats on a schedule. Use whenever the user mentions repetition (hourly, daily, weekly, monthly, every N hours/days/weeks/months).",
+			Name:          "create_recurring_reminder",
+			PersistsState: true,
+			Description:   "Create a reminder that repeats on a schedule. Use whenever the user mentions repetition (hourly, daily, weekly, monthly, every N hours/days/weeks/months).",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -125,9 +125,9 @@ func (s *ReminderTools) GetReminderTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "cancel_reminder",
-			WritesMemory: true,
-			Description:  "Cancel a reminder by its ID. For recurring reminders, this cancels all future occurrences.",
+			Name:          "cancel_reminder",
+			PersistsState: true,
+			Description:   "Cancel a reminder by its ID. For recurring reminders, this cancels all future occurrences.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -384,7 +384,7 @@ func (s *ReminderTools) handleCancelReminder(userID int64, arguments string) (st
 }
 
 // lookupUserTimezone resolves a user's stored 'timezone' preference. Both ReminderTools
-// (listing reminders in the user's local time) and ReminderScheduler (calculating a
+// (listing reminders in the user's local time) and ReminderPoller (calculating a
 // recurring reminder's next occurrence) need this same lookup at different points in
 // the reminder lifecycle.
 func lookupUserTimezone(prefRepo *repositories.PreferenceRepo, userID int64) (*time.Location, error) {

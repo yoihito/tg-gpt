@@ -12,25 +12,25 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/telegram_utils"
 )
 
-// dispatchedTextService runs the real TextService behind the real dispatcher, replying
+// dispatchedTurnService runs the real TurnService behind the real dispatcher, replying
 // through a fake Telegram server.
-func dispatchedTextService(t *testing.T, streams [][]llm.StreamEvent) (*textServiceIntegrationHarness, *TurnDispatcher, *fakeTelegramServer) {
+func dispatchedTurnService(t *testing.T, streams [][]llm.StreamEvent) (*turnServiceIntegrationHarness, *DialogQueue, *fakeTelegramServer) {
 	t.Helper()
-	h := newTextServiceIntegrationHarness(t, streams)
+	h := newTurnServiceIntegrationHarness(t, streams)
 	fakeTg := newFakeTelegramServer(t)
-	h.textService.replies = telegram_utils.NewStreamerFactory(newTestBot(t, fakeTg.server.URL))
-	d := NewTurnDispatcher(h.db, repositories.NewDialogEventRepo(h.db), h.traceStore, h.textService, &fakeReminderHandler{}, h.userRepo)
+	h.turnService.replies = telegram_utils.NewStreamerFactory(newTestBot(t, fakeTg.server.URL))
+	d := NewDialogQueue(h.db, repositories.NewDialogJobRepo(h.db), h.traceStore, h.turnService, &fakeReminderHandler{}, h.userRepo)
 	t.Cleanup(func() { _ = d.Stop(context.Background()) })
 	return h, d, fakeTg
 }
 
-func waitDialogIdle(t *testing.T, d *TurnDispatcher, user models.User, dialogID int64) {
+func waitDialogIdle(t *testing.T, d *DialogQueue, user models.User, dialogID int64) {
 	t.Helper()
 	waitUntil(t, 3*time.Second, func() bool { return !d.isActive(user.Id, dialogID) })
 }
 
 func TestDispatchedTurnAndRetryReplyToTheStoredMessage(t *testing.T) {
-	h, d, fakeTg := dispatchedTextService(t, [][]llm.StreamEvent{
+	h, d, fakeTg := dispatchedTurnService(t, [][]llm.StreamEvent{
 		{{TextDelta: "first answer"}},
 		{{TextDelta: "retry answer"}},
 	})
@@ -69,7 +69,7 @@ func TestDispatchedTurnAndRetryReplyToTheStoredMessage(t *testing.T) {
 }
 
 func TestDispatchedRetryWithNothingToRetryRepliesToTheCommand(t *testing.T) {
-	h, d, fakeTg := dispatchedTextService(t, nil)
+	h, d, fakeTg := dispatchedTurnService(t, nil)
 
 	if err := d.EnqueueRetry(context.Background(), h.user, testDialogID, 400); err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestDispatchedRetryWithNothingToRetryRepliesToTheCommand(t *testing.T) {
 }
 
 func TestDispatchedRetryOfAnImageMessageRegeneratesTheAnswer(t *testing.T) {
-	h, d, fakeTg := dispatchedTextService(t, [][]llm.StreamEvent{
+	h, d, fakeTg := dispatchedTurnService(t, [][]llm.StreamEvent{
 		{{TextDelta: "a cat"}},
 		{{TextDelta: "a tabby cat"}},
 	})
@@ -113,8 +113,8 @@ func TestDispatchedRetryOfAnImageMessageRegeneratesTheAnswer(t *testing.T) {
 }
 
 func TestAFailedTurnGetsANoticeAndACancelledOneAnInterruptedNote(t *testing.T) {
-	h, _, fakeTg := dispatchedTextService(t, nil)
-	streamer := h.textService.replyStream(h.user, testDialogID, 600)
+	h, _, fakeTg := dispatchedTurnService(t, nil)
+	streamer := h.turnService.replyStream(h.user, testDialogID, 600)
 	if _, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 600); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestAFailedTurnGetsANoticeAndACancelledOneAnInterruptedNote(t *testing.T) {
 	// nothing sent to the chat.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	h.textService.finishTurn(cancelled, h.user, testDialogID, streamer, context.Canceled)
+	h.turnService.finishTurn(cancelled, h.user, testDialogID, streamer, context.Canceled)
 	events := h.traceEvents(t, testDialogID)
 	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != interruptedNote {
 		t.Fatalf("expected the interrupted note as the answer, got %d events", len(events))
@@ -133,26 +133,26 @@ func TestAFailedTurnGetsANoticeAndACancelledOneAnInterruptedNote(t *testing.T) {
 	}
 
 	// Any other failure: a notice in the chat.
-	h.textService.finishTurn(context.Background(), h.user, testDialogID, streamer, errors.New("provider down"))
+	h.turnService.finishTurn(context.Background(), h.user, testDialogID, streamer, errors.New("provider down"))
 	if sent := fakeTg.sentMessages(); len(sent) != 1 || sent[0] != failedAnswerNotice {
 		t.Fatalf("expected the failure notice, got %#v", sent)
 	}
 }
 
 func TestACancelledTurnWhoseAnswerWasSavedIsNotMarkedInterrupted(t *testing.T) {
-	h, _, _ := dispatchedTextService(t, nil)
-	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 700)
+	h, _, _ := dispatchedTurnService(t, nil)
+	turn, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 700)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The final answer was saved; the cancel arrived while it was still being delivered.
-	if _, err := h.traceStore.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, Content: "the full answer"}, "m", 0); err != nil {
+	if _, err := h.traceStore.AppendModelMsg(turn, llm.Message{Role: llm.RoleAssistant, Content: "the full answer"}, "m", 0); err != nil {
 		t.Fatal(err)
 	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	h.textService.finishTurn(cancelled, h.user, testDialogID, nil, context.Canceled)
+	h.turnService.finishTurn(cancelled, h.user, testDialogID, nil, context.Canceled)
 
 	events := h.traceEvents(t, testDialogID)
 	if len(events) != 2 || decodePayload[models.ModelMsgPayload](t, events[1].Payload).Content != "the full answer" {
@@ -161,11 +161,11 @@ func TestACancelledTurnWhoseAnswerWasSavedIsNotMarkedInterrupted(t *testing.T) {
 }
 
 func TestACancelledTurnStartsNoModelCallAndIsMarkedInterrupted(t *testing.T) {
-	h, _, _ := dispatchedTextService(t, [][]llm.StreamEvent{{{TextDelta: "never sent"}}})
+	h, _, _ := dispatchedTurnService(t, [][]llm.StreamEvent{{{TextDelta: "never sent"}}})
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// What the worker does with a unit /cancel reached while it was being taken.
+	// What the worker does with a job /cancel reached while it was being claimed.
 	if err := h.runChatTurnWithContext(cancelled, t, 800, llm.Message{Role: llm.RoleUser, Content: "cancelled early"}); err == nil {
 		t.Fatal("expected the cancelled turn to fail")
 	}
@@ -177,18 +177,18 @@ func TestACancelledTurnStartsNoModelCallAndIsMarkedInterrupted(t *testing.T) {
 }
 
 func TestARetryCancelledBeforeItStartsKeepsTheOldAnswer(t *testing.T) {
-	h, _, _ := dispatchedTextService(t, nil)
-	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 900)
+	h, _, _ := dispatchedTurnService(t, nil)
+	turn, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, llm.Message{Role: llm.RoleUser, Content: "question"}, 900)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.traceStore.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, Content: "old answer"}, "m", 0); err != nil {
+	if _, err := h.traceStore.AppendModelMsg(turn, llm.Message{Role: llm.RoleAssistant, Content: "old answer"}, "m", 0); err != nil {
 		t.Fatal(err)
 	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := h.textService.Retry(cancelled, h.user, testDialogID, 901); err == nil {
+	if err := h.turnService.RegenerateAnswer(cancelled, h.user, testDialogID, 901); err == nil {
 		t.Fatal("expected the cancelled retry to stop")
 	}
 

@@ -79,14 +79,14 @@ func newTestBot(t *testing.T, url string) *tele.Bot {
 }
 
 // syncFiringQueue fires each queued reminder immediately, standing in for the dialog
-// actor so these tests exercise claim → fire → reschedule end to end. Queueing order
-// and per-dialog serialization are covered by the TurnDispatcher tests.
+// worker so these tests exercise claim → fire → reschedule end to end. Queueing order
+// and per-dialog serialization are covered by the DialogQueue tests.
 type syncFiringQueue struct {
 	firer *ReminderFirer
 	users *repositories.UserRepo
 }
 
-func (q syncFiringQueue) Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error {
+func (q syncFiringQueue) Enqueue(ctx context.Context, ev repositories.NewDialogJob) error {
 	payload, err := json.Marshal(ev.Payload)
 	if err != nil {
 		return err
@@ -95,23 +95,23 @@ func (q syncFiringQueue) Enqueue(ctx context.Context, ev repositories.NewDialogE
 	if err != nil {
 		return err
 	}
-	return q.firer.HandleReminderEvent(ctx, user, payload)
+	return q.firer.HandleReminderJob(ctx, user, payload)
 }
 
 // newSyncReminders builds a scheduler whose claimed reminders fire synchronously.
-func newSyncReminders(repos reminderTestRepos, bot *tele.Bot, runner ScheduledActionRunner) (*ReminderScheduler, *ReminderFirer) {
+func newSyncReminders(repos reminderTestRepos, bot *tele.Bot, runner ScheduledTurnRunner) (*ReminderPoller, *ReminderFirer) {
 	firer := NewReminderFirer(repos.reminderRepo, repos.userRepo, repos.prefRepo, NewTraceStore(repos.traceRepo), bot, runner)
-	return NewReminderScheduler(repos.reminderRepo, syncFiringQueue{firer: firer, users: repos.userRepo}), firer
+	return NewReminderPoller(repos.reminderRepo, syncFiringQueue{firer: firer, users: repos.userRepo}), firer
 }
 
 type scheduledRunnerFunc func(context.Context, models.User, models.Reminder) (bool, string, error)
 
-func (f scheduledRunnerFunc) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error) {
+func (f scheduledRunnerFunc) RunScheduledTurn(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledTurnResult, error) {
 	notified, message, err := f(ctx, user, reminder)
-	return ScheduledActionResult{Notified: notified, Message: message}, err
+	return ScheduledTurnResult{Notified: notified, Message: message}, err
 }
 
-func TestReminderSchedulerFiresDueOneShotReminder(t *testing.T) {
+func TestReminderPollerFiresDueOneShotReminder(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -142,7 +142,7 @@ func TestReminderSchedulerFiresDueOneShotReminder(t *testing.T) {
 	}
 }
 
-func TestReminderSchedulerRoutesNotifyReminderToOriginThread(t *testing.T) {
+func TestReminderPollerRoutesNotifyReminderToOriginThread(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -170,7 +170,7 @@ func TestReminderSchedulerRoutesNotifyReminderToOriginThread(t *testing.T) {
 	}
 }
 
-func TestReminderSchedulerSkipsReminderNotYetDue(t *testing.T) {
+func TestReminderPollerSkipsReminderNotYetDue(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -189,7 +189,7 @@ func TestReminderSchedulerSkipsReminderNotYetDue(t *testing.T) {
 	}
 }
 
-func TestReminderSchedulerReschedulesRecurringReminderAfterFiring(t *testing.T) {
+func TestReminderPollerReschedulesRecurringReminderAfterFiring(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -262,7 +262,7 @@ func TestNextFutureOccurrenceFastForwardsThroughDrift(t *testing.T) {
 	}
 }
 
-func TestReminderSchedulerFiresOnceForHourlyReminderThatDriftedFarBehind(t *testing.T) {
+func TestReminderPollerFiresOnceForHourlyReminderThatDriftedFarBehind(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -303,7 +303,7 @@ func TestReminderSchedulerFiresOnceForHourlyReminderThatDriftedFarBehind(t *test
 	}
 }
 
-func TestReminderSchedulerDoesNotDoubleFireAConcurrentlyClaimedReminder(t *testing.T) {
+func TestReminderPollerDoesNotDoubleFireAConcurrentlyClaimedReminder(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	scheduler, _ := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -419,18 +419,18 @@ func TestScheduledDeliveryTimeoutReleasesClaim(t *testing.T) {
 }
 
 // turnReturningRunner reports a notified run whose turn is already in the trace, like
-// TextService.RunScheduledAction.
+// TurnService.RunScheduledTurn.
 type turnReturningRunner struct{ trace *TraceStore }
 
-func (r turnReturningRunner) RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error) {
-	mctx, err := r.trace.BeginTurn(user.Id, reminder.DialogID, llm.Message{Role: llm.RoleUser, Content: "[Scheduled reminder action triggered]"}, 0)
+func (r turnReturningRunner) RunScheduledTurn(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledTurnResult, error) {
+	turn, err := r.trace.BeginTurn(user.Id, reminder.DialogID, llm.Message{Role: llm.RoleUser, Content: "[Scheduled reminder action triggered]"}, 0)
 	if err != nil {
-		return ScheduledActionResult{}, err
+		return ScheduledTurnResult{}, err
 	}
-	if _, err := r.trace.AppendModelMsg(mctx, llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Name: "notify_user", Arguments: `{"message":"scheduled answer"}`}}}, "m", 0); err != nil {
-		return ScheduledActionResult{}, err
+	if _, err := r.trace.AppendModelMsg(turn, llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Name: "notify_user", Arguments: `{"message":"scheduled answer"}`}}}, "m", 0); err != nil {
+		return ScheduledTurnResult{}, err
 	}
-	return ScheduledActionResult{Notified: true, Message: "scheduled answer", Turn: mctx}, nil
+	return ScheduledTurnResult{Notified: true, Message: "scheduled answer", TraceTurn: turn}, nil
 }
 
 func TestFailedScheduledDeliveryDiscardsTheRun(t *testing.T) {
@@ -462,11 +462,11 @@ func TestFailedScheduledDeliveryDiscardsTheRun(t *testing.T) {
 // recordingQueue records enqueued events without running them.
 type recordingQueue struct {
 	mu     sync.Mutex
-	events []repositories.NewDialogEvent
+	events []repositories.NewDialogJob
 	err    error
 }
 
-func (q *recordingQueue) Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error {
+func (q *recordingQueue) Enqueue(ctx context.Context, ev repositories.NewDialogJob) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.err != nil {
@@ -476,10 +476,10 @@ func (q *recordingQueue) Enqueue(ctx context.Context, ev repositories.NewDialogE
 	return nil
 }
 
-func TestReminderSchedulerClaimsAndQueuesWithoutFiring(t *testing.T) {
+func TestReminderPollerClaimsAndQueuesWithoutFiring(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	queue := &recordingQueue{}
-	scheduler := NewReminderScheduler(repos.reminderRepo, queue)
+	scheduler := NewReminderPoller(repos.reminderRepo, queue)
 	remindAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, DialogID: 42, Message: "drink water", RemindAt: remindAt,
@@ -494,8 +494,8 @@ func TestReminderSchedulerClaimsAndQueuesWithoutFiring(t *testing.T) {
 		t.Fatalf("expected one queued event, got %#v", queue.events)
 	}
 	ev := queue.events[0]
-	payload, ok := ev.Payload.(reminderEventPayload)
-	if ev.Kind != repositories.DialogEventKindReminder || ev.DialogID != 42 || !ok || payload.ReminderID != id || payload.RemindAt != remindAt.Unix() {
+	payload, ok := ev.Payload.(reminderJobPayload)
+	if ev.Kind != repositories.JobKindReminder || ev.DialogID != 42 || !ok || payload.ReminderID != id || payload.RemindAt != remindAt.Unix() {
 		t.Fatalf("expected the occurrence queued on its dialog, got %#v", ev)
 	}
 	reminder, err := repos.reminderRepo.GetReminderByID(id, reminderTestUserID)
@@ -503,13 +503,13 @@ func TestReminderSchedulerClaimsAndQueuesWithoutFiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reminder.IsProcessing || reminder.IsFired {
-		t.Fatal("a queued reminder should stay claimed and unfired until the actor fires it")
+		t.Fatal("a queued reminder should stay claimed and unfired until the worker fires it")
 	}
 }
 
-func TestReminderSchedulerReleasesClaimWhenQueueingFails(t *testing.T) {
+func TestReminderPollerReleasesClaimWhenQueueingFails(t *testing.T) {
 	repos := newReminderTestRepos(t)
-	scheduler := NewReminderScheduler(repos.reminderRepo, &recordingQueue{err: errors.New("db locked")})
+	scheduler := NewReminderPoller(repos.reminderRepo, &recordingQueue{err: errors.New("db locked")})
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, Message: "drink water", RemindAt: time.Now().Add(-time.Minute),
 	})
@@ -528,24 +528,24 @@ func TestReminderSchedulerReleasesClaimWhenQueueingFails(t *testing.T) {
 	}
 }
 
-func TestReminderSchedulerStartStopAndRestart(t *testing.T) {
+func TestReminderPollerStartStopAndRestart(t *testing.T) {
 	repos := newReminderTestRepos(t)
-	scheduler := NewReminderScheduler(repos.reminderRepo, &recordingQueue{})
+	scheduler := NewReminderPoller(repos.reminderRepo, &recordingQueue{})
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
-		if err := scheduler.StartScheduler(ctx); err != nil {
+		if err := scheduler.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := scheduler.StartScheduler(ctx); err == nil {
+		if err := scheduler.Start(ctx); err == nil {
 			t.Fatal("expected a second Start while running to fail")
 		}
-		if err := scheduler.StopScheduler(ctx); err != nil {
+		if err := scheduler.Stop(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
-func TestHandleReminderEventSkipsStaleEvents(t *testing.T) {
+func TestHandleReminderJobSkipsStaleOccurrences(t *testing.T) {
 	repos := newReminderTestRepos(t)
 	fakeTg := newFakeTelegramServer(t)
 	_, firer := newSyncReminders(repos, newTestBot(t, fakeTg.server.URL), nil)
@@ -577,13 +577,13 @@ func TestHandleReminderEventSkipsStaleEvents(t *testing.T) {
 	}
 	moved := newClaimed(t)
 
-	for name, ev := range map[string]reminderEventPayload{
+	for name, ev := range map[string]reminderJobPayload{
 		"cancelled":            {ReminderID: cancelled, RemindAt: remindAt.Unix()},
 		"claim released":       {ReminderID: released, RemindAt: remindAt.Unix()},
 		"different occurrence": {ReminderID: moved, RemindAt: remindAt.Add(-time.Hour).Unix()},
 	} {
 		payload, _ := json.Marshal(ev)
-		if err := firer.HandleReminderEvent(context.Background(), user, payload); err != nil {
+		if err := firer.HandleReminderJob(context.Background(), user, payload); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
@@ -613,8 +613,8 @@ func TestDispatcherStopCancelsAFloodedReminderAndReleasesIt(t *testing.T) {
 		scheduledRunnerFunc(func(context.Context, models.User, models.Reminder) (bool, string, error) {
 			return true, "scheduled answer", nil
 		}))
-	dispatcher := NewTurnDispatcher(repos.db, repositories.NewDialogEventRepo(repos.db), traceStore, &fakeChatHandler{}, firer, repos.userRepo)
-	scheduler := NewReminderScheduler(repos.reminderRepo, dispatcher)
+	dispatcher := NewDialogQueue(repos.db, repositories.NewDialogJobRepo(repos.db), traceStore, &fakeChatHandler{}, firer, repos.userRepo)
+	scheduler := NewReminderPoller(repos.reminderRepo, dispatcher)
 
 	id, err := repos.reminderRepo.CreateReminder(models.Reminder{
 		UserID: reminderTestUserID, DialogID: 42, Message: "scheduled action", RemindAt: time.Now().Add(-time.Minute),

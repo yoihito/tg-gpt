@@ -19,8 +19,8 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 )
 
-func TestTextServiceIntegrationSimpleTextTurnPersistsTraceAndUsage(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationSimpleTextTurnPersistsTraceAndUsage(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{
 			{Usage: &llm.Usage{InputTokens: 3, OutputTokens: 4}},
 			{TextDelta: "Hello"},
@@ -68,8 +68,8 @@ func TestTextServiceIntegrationSimpleTextTurnPersistsTraceAndUsage(t *testing.T)
 	}
 }
 
-func TestTextServiceIntegrationToolLoopPersistsProtocolOrderedTrace(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationToolLoopPersistsProtocolOrderedTrace(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{
 			{ToolCalls: []llm.ToolCall{{
 				ID:        "call_1",
@@ -140,9 +140,9 @@ func TestTextServiceIntegrationToolLoopPersistsProtocolOrderedTrace(t *testing.T
 	}
 }
 
-func TestTextServiceIntegrationReasoningIsStoredAndReplayedOnLaterTurns(t *testing.T) {
+func TestTurnServiceIntegrationReasoningIsStoredAndReplayedOnLaterTurns(t *testing.T) {
 	reasoning := json.RawMessage(`{"type":"reasoning","id":"rs_1"}`)
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{{ProviderItem: reasoning}, {TextDelta: "first answer"}},
 		{{TextDelta: "second answer"}},
 	})
@@ -167,14 +167,14 @@ func TestTextServiceIntegrationReasoningIsStoredAndReplayedOnLaterTurns(t *testi
 	if replayed == nil {
 		t.Fatalf("first answer was not replayed: %#v", requests[1].Messages)
 	}
-	if replayed.ProviderState == nil || len(replayed.ProviderState.Items) != 1 ||
-		string(replayed.ProviderState.Items[0]) != string(reasoning) {
-		t.Fatalf("reasoning was not replayed from the trace: %#v", replayed.ProviderState)
+	if replayed.ProviderItems == nil || len(replayed.ProviderItems.Items) != 1 ||
+		string(replayed.ProviderItems.Items[0]) != string(reasoning) {
+		t.Fatalf("reasoning was not replayed from the trace: %#v", replayed.ProviderItems)
 	}
 }
 
-func TestTextServiceIntegrationToolErrorContinuesTurn(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationToolErrorContinuesTurn(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{
 			{ToolCalls: []llm.ToolCall{{
 				ID:        "call_1",
@@ -225,9 +225,9 @@ func TestTextServiceIntegrationToolErrorContinuesTurn(t *testing.T) {
 	}
 }
 
-func TestTextServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T) {
-	streams := make([][]llm.StreamEvent, 0, maxToolIterations)
-	for i := 0; i < maxToolIterations; i++ {
+func TestTurnServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T) {
+	streams := make([][]llm.StreamEvent, 0, maxSteps)
+	for i := 0; i < maxSteps; i++ {
 		streams = append(streams, []llm.StreamEvent{
 			{ToolCalls: []llm.ToolCall{{
 				ID:        fmt.Sprintf("call_%d", i),
@@ -237,7 +237,7 @@ func TestTextServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T
 			}}},
 		})
 	}
-	h := newTextServiceIntegrationHarness(t, streams)
+	h := newTurnServiceIntegrationHarness(t, streams)
 
 	err := h.runChatTurn(t, 501, llm.Message{
 		Role:    llm.RoleUser,
@@ -246,18 +246,18 @@ func TestTextServiceIntegrationMaxToolIterationsStopsTurnGracefully(t *testing.T
 	if err != nil {
 		t.Fatalf("expected a graceful stop at the iteration cap, got error: %v", err)
 	}
-	if resp := h.finalAnswer(t); resp != capMessage {
+	if resp := h.finalAnswer(t); resp != stepLimitMessage {
 		t.Fatalf("expected the iteration-cap notice as the final answer, got %q", resp)
 	}
 
 	requests := h.llmClient.requestsSnapshot()
-	if len(requests) != maxToolIterations {
-		t.Fatalf("llm requests: got %d want %d (cap should stop before requesting again)", len(requests), maxToolIterations)
+	if len(requests) != maxSteps {
+		t.Fatalf("llm requests: got %d want %d (cap should stop before requesting again)", len(requests), maxSteps)
 	}
 }
 
-func TestTextServiceIntegrationRetryReplacesOnlyTheFinalAnswer(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationRetryReplacesOnlyTheFinalAnswer(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{{TextDelta: "first answer"}},
 		{{TextDelta: "retry answer"}},
 	})
@@ -270,7 +270,7 @@ func TestTextServiceIntegrationRetryReplacesOnlyTheFinalAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := h.textService.Retry(context.Background(), h.user, testDialogID, 302); err != nil {
+	if err := h.turnService.RegenerateAnswer(context.Background(), h.user, testDialogID, 302); err != nil {
 		t.Fatal(err)
 	}
 
@@ -297,8 +297,8 @@ func TestTextServiceIntegrationRetryReplacesOnlyTheFinalAnswer(t *testing.T) {
 	}
 }
 
-func TestTextServiceIntegrationRetryKeepsToolCallsAndDoesNotRerunThem(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationRetryKeepsToolCallsAndDoesNotRerunThem(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{{ToolCalls: []llm.ToolCall{{ID: "call_1", Index: 0, Name: "list_memories", Arguments: "{}"}}}},
 		{{TextDelta: "first answer"}},
 		{{TextDelta: "retry answer"}},
@@ -312,7 +312,7 @@ func TestTextServiceIntegrationRetryKeepsToolCallsAndDoesNotRerunThem(t *testing
 		t.Fatal(err)
 	}
 
-	if err := h.textService.Retry(context.Background(), h.user, testDialogID, 202); err != nil {
+	if err := h.turnService.RegenerateAnswer(context.Background(), h.user, testDialogID, 202); err != nil {
 		t.Fatal(err)
 	}
 
@@ -341,8 +341,8 @@ func TestTextServiceIntegrationRetryKeepsToolCallsAndDoesNotRerunThem(t *testing
 	}
 }
 
-func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationRunScheduledTurnNotifiesViaTool(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{
 			{ToolCalls: []llm.ToolCall{{
 				ID:        "call_1",
@@ -358,7 +358,7 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 		ID: 1, UserID: h.user.Id, DialogID: testDialogID,
 		Message: "check news", ActionType: models.ReminderActionPrompt, ActionPrompt: "check for news",
 	}
-	result, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
+	result, err := h.turnService.RunScheduledTurn(context.Background(), h.user, reminder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,10 +382,10 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 
 	// An undelivered result must be discardable, so a retry doesn't see the
 	// notify_user call and conclude the news was already reported.
-	if result.Turn.UserTraceID == 0 {
+	if result.TraceTurn.FirstUserMsgID == 0 {
 		t.Fatal("expected the run's Turn to be reported")
 	}
-	if err := h.traceStore.DiscardTurn(result.Turn); err != nil {
+	if err := h.traceStore.DiscardTurn(result.TraceTurn); err != nil {
 		t.Fatal(err)
 	}
 	if left := h.traceEvents(t, testDialogID); len(left) != 0 {
@@ -393,8 +393,8 @@ func TestTextServiceIntegrationRunScheduledActionNotifiesViaTool(t *testing.T) {
 	}
 }
 
-func TestTextServiceIntegrationRunScheduledActionSkipsWhenNoToolCall(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, [][]llm.StreamEvent{
+func TestTurnServiceIntegrationRunScheduledTurnSkipsWhenNoToolCall(t *testing.T) {
+	h := newTurnServiceIntegrationHarness(t, [][]llm.StreamEvent{
 		{{TextDelta: "Nothing new since last check."}},
 	})
 
@@ -402,7 +402,7 @@ func TestTextServiceIntegrationRunScheduledActionSkipsWhenNoToolCall(t *testing.
 		ID: 1, UserID: h.user.Id, DialogID: testDialogID,
 		Message: "check news", ActionType: models.ReminderActionPrompt, ActionPrompt: "check for news",
 	}
-	result, err := h.textService.RunScheduledAction(context.Background(), h.user, reminder)
+	result, err := h.turnService.RunScheduledTurn(context.Background(), h.user, reminder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,20 +414,20 @@ func TestTextServiceIntegrationRunScheduledActionSkipsWhenNoToolCall(t *testing.
 // TestScheduledActionRunnerExcludesConsolidation locks in the fix for a scheduled
 // check's synthetic "[Scheduled reminder action triggered]" input triggering fact/
 // preference extraction as if the user had said it: the chat and scheduled-action
-// Definitions must run on separate Runners, and only the chat one may carry
-// ConsolidationPlugin.
+// Agents must run on separate Runners, and only the chat one may carry
+// MemoryExtractionPlugin.
 func TestScheduledActionRunnerExcludesConsolidation(t *testing.T) {
-	h := newTextServiceIntegrationHarness(t, nil)
+	h := newTurnServiceIntegrationHarness(t, nil)
 
-	for _, p := range h.textService.scheduledActionRunner.plugins {
-		if _, ok := p.(*ConsolidationPlugin); ok {
+	for _, p := range h.turnService.scheduledActionRunner.plugins {
+		if _, ok := p.(*MemoryExtractionPlugin); ok {
 			t.Fatal("scheduled-action runner must not run consolidation")
 		}
 	}
 
 	foundOnChatRunner := false
-	for _, p := range h.textService.runner.plugins {
-		if _, ok := p.(*ConsolidationPlugin); ok {
+	for _, p := range h.turnService.runner.plugins {
+		if _, ok := p.(*MemoryExtractionPlugin); ok {
 			foundOnChatRunner = true
 		}
 	}
@@ -436,17 +436,17 @@ func TestScheduledActionRunnerExcludesConsolidation(t *testing.T) {
 	}
 }
 
-type textServiceIntegrationHarness struct {
+type turnServiceIntegrationHarness struct {
 	db          *database.DB
 	user        models.User
 	userRepo    *repositories.UserRepo
 	traceRepo   *repositories.TraceRepo
 	traceStore  *TraceStore
-	textService *TextService
+	turnService *TurnService
 	llmClient   *fakeLLMClient
 }
 
-func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent) *textServiceIntegrationHarness {
+func newTurnServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent) *turnServiceIntegrationHarness {
 	t.Helper()
 
 	db, err := database.NewDB(filepath.Join(t.TempDir(), "test.db"))
@@ -501,8 +501,8 @@ func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent)
 		SemanticDedupCosine: 0.95,
 	})
 	episodeStore := NewEpisodeStore(traceRepo, episodeRepo, summarizer, embedder, EpisodeConfig{MinTurns: 2})
-	memoryPlugin := NewMemoryPlugin(traceStore, retriever)
-	consolidationPlugin := NewConsolidationPlugin(consolidator)
+	historyPlugin := NewHistoryPlugin(traceStore, retriever)
+	memoryExtractionPlugin := NewMemoryExtractionPlugin(consolidator)
 
 	memoryService := NewMemoryService(prefRepo, consolidator, episodeStore)
 	reminderTools := NewReminderTools(reminderRepo, prefRepo)
@@ -510,17 +510,17 @@ func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent)
 		models:  map[string]struct{}{"test-model": {}},
 		streams: streams,
 	}
-	textService := NewTextService(TextServiceDeps{
-		Client:              llmClient,
-		UsersRepo:           userRepo,
-		MemoryService:       memoryService,
-		Trace:               traceStore,
-		Episodes:            episodeStore,
-		MemoryPlugin:        memoryPlugin,
-		ConsolidationPlugin: consolidationPlugin,
-		ReminderTools:       reminderTools,
-		WebSearchService:    nil,
-		DefaultModel:        "test-model",
+	turnService := NewTurnService(TurnServiceDeps{
+		Client:                 llmClient,
+		UsersRepo:              userRepo,
+		MemoryService:          memoryService,
+		Trace:                  traceStore,
+		Episodes:               episodeStore,
+		HistoryPlugin:          historyPlugin,
+		MemoryExtractionPlugin: memoryExtractionPlugin,
+		ReminderTools:          reminderTools,
+		WebSearchService:       nil,
+		DefaultModel:           "test-model",
 	})
 
 	user, err := userRepo.Register(12345, "Vadim", "", "vadim", 54321, true, "test-model")
@@ -528,37 +528,37 @@ func newTextServiceIntegrationHarness(t *testing.T, streams [][]llm.StreamEvent)
 		t.Fatal(err)
 	}
 
-	return &textServiceIntegrationHarness{
+	return &turnServiceIntegrationHarness{
 		db:          db,
 		user:        user,
 		userRepo:    userRepo,
 		traceRepo:   traceRepo,
 		traceStore:  traceStore,
-		textService: textService,
+		turnService: turnService,
 		llmClient:   llmClient,
 	}
 }
 
 // runChatTurn writes msg to the trace the way the dialog worker does when it takes a
-// queued message, then runs it through RunQueuedTurn, the entry point production uses.
-func (h *textServiceIntegrationHarness) runChatTurn(t *testing.T, tgMsgID int64, msg llm.Message) error {
+// queued message, then runs it through RunChatTurn, the entry point production uses.
+func (h *turnServiceIntegrationHarness) runChatTurn(t *testing.T, tgMsgID int64, msg llm.Message) error {
 	t.Helper()
 	return h.runChatTurnWithContext(context.Background(), t, tgMsgID, msg)
 }
 
-func (h *textServiceIntegrationHarness) runChatTurnWithContext(ctx context.Context, t *testing.T, tgMsgID int64, msg llm.Message) error {
+func (h *turnServiceIntegrationHarness) runChatTurnWithContext(ctx context.Context, t *testing.T, tgMsgID int64, msg llm.Message) error {
 	t.Helper()
-	mctx, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, msg, tgMsgID)
+	turn, err := h.traceStore.BeginTurn(h.user.Id, testDialogID, msg, tgMsgID)
 	if err != nil {
 		return err
 	}
-	input := UserInput{TraceID: mctx.UserTraceID, TgMessageID: tgMsgID, Message: msg}
-	return h.textService.RunQueuedTurn(ctx, h.user, mctx, []UserInput{input}, nil)
+	input := UserInput{TraceID: turn.FirstUserMsgID, TgMessageID: tgMsgID, Message: msg}
+	return h.turnService.RunChatTurn(ctx, h.user, turn, []UserInput{input}, nil)
 }
 
 // finalAnswer returns the content of the dialog's last trace event, which must be a
 // model message.
-func (h *textServiceIntegrationHarness) finalAnswer(t *testing.T) string {
+func (h *turnServiceIntegrationHarness) finalAnswer(t *testing.T) string {
 	t.Helper()
 	events := h.traceEvents(t, testDialogID)
 	last := events[len(events)-1]
@@ -568,7 +568,7 @@ func (h *textServiceIntegrationHarness) finalAnswer(t *testing.T) string {
 	return decodePayload[models.ModelMsgPayload](t, last.Payload).Content
 }
 
-func (h *textServiceIntegrationHarness) traceEvents(t *testing.T, dialogID int64) []models.TraceEvent {
+func (h *turnServiceIntegrationHarness) traceEvents(t *testing.T, dialogID int64) []models.TraceEvent {
 	t.Helper()
 	events, err := h.traceRepo.GetAllForDialog(h.user.Id, dialogID)
 	if err != nil {

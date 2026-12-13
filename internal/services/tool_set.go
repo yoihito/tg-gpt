@@ -30,7 +30,7 @@ func ValidateToolArguments(name, arguments string) error {
 // failures should be encoded in the returned string (so the model can see and
 // react to them); the error return is for failures that make the result
 // meaningless, e.g. the tool being unavailable in the current mode.
-type ToolHandler func(ctx context.Context, mctx TurnContext, user models.User, call llm.ToolCall) (string, error)
+type ToolHandler func(ctx context.Context, turn TurnRef, user models.User, call llm.ToolCall) (string, error)
 
 // ToolSet is a name-keyed registry of tool definitions and their handlers. It
 // doubles as the allow-list for whatever mode it was built for (e.g. default
@@ -69,7 +69,7 @@ func (s *ToolSet) Lookup(name string) (llm.Tool, bool) {
 	return llm.Tool{}, false
 }
 
-func (s *ToolSet) Execute(ctx context.Context, mctx TurnContext, user models.User, call llm.ToolCall) (string, error) {
+func (s *ToolSet) Execute(ctx context.Context, turn TurnRef, user models.User, call llm.ToolCall) (string, error) {
 	handler, ok := s.handlers[call.Name]
 	if !ok {
 		slog.WarnContext(ctx, "Tool call: unavailable in this mode", "tool", call.Name)
@@ -77,7 +77,7 @@ func (s *ToolSet) Execute(ctx context.Context, mctx TurnContext, user models.Use
 	}
 	slog.InfoContext(ctx, "Tool call: starting", "tool", call.Name, "arguments", call.Arguments)
 	start := time.Now()
-	result, err := handler(ctx, mctx, user, call)
+	result, err := handler(ctx, turn, user, call)
 	duration := time.Since(start)
 	if err != nil {
 		slog.WarnContext(ctx, "Tool call: failed", "tool", call.Name, "duration", duration.String(), "error", err)

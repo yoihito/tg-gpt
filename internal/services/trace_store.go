@@ -21,20 +21,20 @@ func NewTraceStore(trace *repositories.TraceRepo) *TraceStore {
 	return &TraceStore{trace: trace}
 }
 
-type TurnContext struct {
-	UserID      int64
-	DialogID    int64
-	UserTraceID int64
+type TurnRef struct {
+	UserID         int64
+	DialogID       int64
+	FirstUserMsgID int64
 }
 
-// BeginTurn writes the user_msg trace event and returns a TurnContext that subsequent
-// calls thread through. The returned UserTraceID is the source_trace_id for any
+// BeginTurn writes the user_msg trace event and returns a TurnRef that subsequent
+// calls thread through. The returned FirstUserMsgID is the source_trace_id for any
 // candidates promoted from this turn.
 func (t *TraceStore) BeginTurn(
 	userID, dialogID int64,
 	msg llm.Message,
 	tgMsgID int64,
-) (TurnContext, error) {
+) (TurnRef, error) {
 	payload := models.UserMsgPayload{
 		Content:      msg.Content,
 		MultiContent: msg.Parts,
@@ -51,9 +51,9 @@ func (t *TraceStore) BeginTurn(
 		TgMessageID: tgPtr,
 	})
 	if err != nil {
-		return TurnContext{}, fmt.Errorf("append user_msg: %w", err)
+		return TurnRef{}, fmt.Errorf("append user_msg: %w", err)
 	}
-	return TurnContext{UserID: userID, DialogID: dialogID, UserTraceID: id}, nil
+	return TurnRef{UserID: userID, DialogID: dialogID, FirstUserMsgID: id}, nil
 }
 
 // UserMsgBatchInput is one message to attach as a user_msg trace event via
@@ -64,8 +64,8 @@ type UserMsgBatchInput struct {
 }
 
 // AppendUserMsgBatchTx appends a batch of user_msg trace events within tx, using the same
-// event shape BeginTurn uses for a single message. TurnDispatcher uses this to attach a
-// burst of coalesced messages atomically alongside DialogEventRepo's own tx-scoped writes,
+// event shape BeginTurn uses for a single message. DialogQueue uses this to attach a
+// burst of coalesced messages atomically alongside DialogJobRepo's own tx-scoped writes,
 // so there's one place that knows how a user_msg trace event is shaped, not two.
 func (t *TraceStore) AppendUserMsgBatchTx(
 	tx *sql.Tx,
@@ -127,19 +127,19 @@ func userMsgFromEvent(e models.TraceEvent) (llm.Message, int64, error) {
 	return msg, tgMsgID, nil
 }
 
-// DiscardTurn deletes the turn mctx began (its user_msg and everything after it). Only
-// safe from inside the dialog's current unit of work (see TurnDispatcher) — otherwise
+// DiscardTurn deletes the turn turn began (its user_msg and everything after it). Only
+// safe from inside the dialog's current job (see DialogQueue) — otherwise
 // it could also delete another turn's events appended after this one began.
-func (t *TraceStore) DiscardTurn(mctx TurnContext) error {
-	if mctx.UserTraceID == 0 {
+func (t *TraceStore) DiscardTurn(turn TurnRef) error {
+	if turn.FirstUserMsgID == 0 {
 		return nil
 	}
-	return t.trace.DeleteFromEvent(mctx.UserID, mctx.DialogID, mctx.UserTraceID)
+	return t.trace.DeleteFromEvent(turn.UserID, turn.DialogID, turn.FirstUserMsgID)
 }
 
 // AppendModelMsg records the assistant's response (with any tool calls) as a model_msg event.
 func (t *TraceStore) AppendModelMsg(
-	mctx TurnContext,
+	turn TurnRef,
 	msg llm.Message,
 	model string,
 	tgMsgID int64,
@@ -147,15 +147,15 @@ func (t *TraceStore) AppendModelMsg(
 	payload := models.ModelMsgPayload{
 		Content:       msg.Content,
 		ToolCalls:     msg.ToolCalls,
-		ProviderState: msg.ProviderState,
+		ProviderItems: msg.ProviderItems,
 	}
 	var tgPtr *int64
 	if tgMsgID != 0 {
 		tgPtr = &tgMsgID
 	}
 	return t.trace.Append(repositories.AppendEventInput{
-		UserID:      mctx.UserID,
-		DialogID:    mctx.DialogID,
+		UserID:      turn.UserID,
+		DialogID:    turn.DialogID,
 		EventType:   models.EventTypeModelMsg,
 		Payload:     payload,
 		TgMessageID: tgPtr,
@@ -165,7 +165,7 @@ func (t *TraceStore) AppendModelMsg(
 
 // AppendToolResult records a tool's response.
 func (t *TraceStore) AppendToolResult(
-	mctx TurnContext,
+	turn TurnRef,
 	toolCallID, name, result string,
 ) (int64, error) {
 	payload := models.ToolResultPayload{
@@ -174,8 +174,8 @@ func (t *TraceStore) AppendToolResult(
 		Result:     result,
 	}
 	return t.trace.Append(repositories.AppendEventInput{
-		UserID:    mctx.UserID,
-		DialogID:  mctx.DialogID,
+		UserID:    turn.UserID,
+		DialogID:  turn.DialogID,
 		EventType: models.EventTypeToolResult,
 		Payload:   payload,
 	})
@@ -188,17 +188,17 @@ func (t *TraceStore) EndsWithAnswer(userID, dialogID int64) (bool, error) {
 }
 
 // IsFirstTurn reports whether the dialog's entire user_msg history consists of exactly
-// attachedCount messages — i.e. whether the batch just attached (TurnDispatcher attaches
-// before calling RunQueuedTurn) is the dialog's very first turn. Safe without extra
-// locking: TurnDispatcher serializes all writes for a given (user, dialog) through its
+// claimedCount messages — i.e. whether the batch just claimed (DialogQueue writes it
+// before calling RunChatTurn) is the dialog's very first turn. Safe without extra
+// locking: DialogQueue serializes all writes for a given (user, dialog) through its
 // own per-dialog goroutine, so nothing else can append more user_msg events for this
-// dialog between attach and this check.
-func (t *TraceStore) IsFirstTurn(userID, dialogID int64, attachedCount int) (bool, error) {
+// dialog between the claim and this check.
+func (t *TraceStore) IsFirstTurn(userID, dialogID int64, claimedCount int) (bool, error) {
 	total, err := t.trace.CountUserTurns(userID, dialogID, 0)
 	if err != nil {
 		return false, err
 	}
-	return total == int64(attachedCount), nil
+	return total == int64(claimedCount), nil
 }
 
 // RecordReminderFire records a fired reminder as a synthetic user/model exchange in

@@ -66,7 +66,7 @@ func (db *DB) Migrate() error {
 	schemaMigrations := []string{
 		createUsersTable,
 		createTraceEventsTable,
-		createDialogEventsTable,
+		createDialogJobsTable,
 		createPreferenceMemoryTable,
 		createFactMemoryTable,
 		createFactMemoryFTS,
@@ -104,7 +104,11 @@ func (db *DB) Migrate() error {
 		return fmt.Errorf("failed to add reminders.dialog_id and hourly recurrence: %w", err)
 	}
 
-	if err := db.migratePendingUserInputsToDialogEvents(); err != nil {
+	if err := db.migrateDialogEventsToDialogJobs(); err != nil {
+		return fmt.Errorf("failed to migrate dialog_events: %w", err)
+	}
+
+	if err := db.migratePendingUserInputsToDialogJobs(); err != nil {
 		return fmt.Errorf("failed to migrate pending_user_inputs: %w", err)
 	}
 
@@ -394,45 +398,49 @@ CREATE INDEX IF NOT EXISTS idx_trace_user_created ON trace_events(user_id, creat
 CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_turn_unique ON trace_events(user_id, dialog_id, turn_index);
 `
 
-// dialog_events is each dialog's work queue: chat messages, reminder firings and
-// /retry requests, processed in order by the dialog's actor (see TurnDispatcher).
+// dialog_jobs is each dialog's work queue: chat messages, reminder firings and
+// /retry requests, processed in order by the dialog's worker (see DialogQueue).
 // A Telegram message (or /retry command) is queued at most once, so an update Telegram
 // delivers twice isn't handled twice. Reminder events have no message ID; a duplicate
 // reminder event is harmless, because the firer skips an occurrence that is no longer
 // claimed and due. Rows don't reference trace_events: /retry and failed scheduled runs delete trace
 // events, and a foreign key from here would block that.
-const createDialogEventsTable = `
-CREATE TABLE IF NOT EXISTS dialog_events (
+const createDialogJobsTable = `
+CREATE TABLE IF NOT EXISTS dialog_jobs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	user_id INTEGER NOT NULL,
 	dialog_id INTEGER NOT NULL,
 	kind TEXT NOT NULL CHECK (kind IN ('message','reminder','retry')),
 	payload TEXT NOT NULL,
 	tg_message_id INTEGER,
-	status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','attached','discarded')),
+	status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed','discarded')),
 	created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
 	updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
 	FOREIGN KEY (user_id) REFERENCES users(id)
 );
-CREATE INDEX IF NOT EXISTS idx_dialog_events_pending
-	ON dialog_events(user_id, dialog_id, status, id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_dialog_events_tg_message
-	ON dialog_events(user_id, dialog_id, tg_message_id);
+CREATE INDEX IF NOT EXISTS idx_dialog_jobs_pending
+	ON dialog_jobs(user_id, dialog_id, status, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dialog_jobs_tg_message
+	ON dialog_jobs(user_id, dialog_id, tg_message_id);
 `
 
-// migratePendingUserInputsToDialogEvents moves rows from the old chat-only queue into
-// dialog_events as message events and drops the old table. Rows already in
-// dialog_events are skipped: after a rollback to a build that still uses the old table
-// and a redeploy, both tables can hold the same Telegram message.
-func (db *DB) migratePendingUserInputsToDialogEvents() error {
-	has, err := tableExists(db.DB, "pending_user_inputs")
-	if err != nil {
+// claimedStatusSQL maps the queue status the previous tables used for a taken row
+// ('attached') to the one dialog_jobs uses.
+const claimedStatusSQL = `CASE status WHEN 'attached' THEN 'claimed' ELSE status END`
+
+// migrateDialogEventsToDialogJobs moves the queue from its previous table, dialog_events,
+// into dialog_jobs and drops the old table (and with it its indexes). It copies rather
+// than renames because the status value changes ('attached' becomes 'claimed') and
+// SQLite can't alter a CHECK constraint. The same copy handles a rollback to a build
+// that recreated dialog_events followed by a redeploy: rows keep their original order,
+// and Telegram messages already in dialog_jobs are skipped. Row ids aren't kept; nothing
+// refers to them.
+func (db *DB) migrateDialogEventsToDialogJobs() error {
+	has, err := tableExists(db.DB, "dialog_events")
+	if err != nil || !has {
 		return err
 	}
-	if !has {
-		return nil
-	}
-	slog.Info("Migrating pending_user_inputs into dialog_events")
+	slog.Info("Migrating dialog_events into dialog_jobs")
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -441,8 +449,41 @@ func (db *DB) migratePendingUserInputsToDialogEvents() error {
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO dialog_events (user_id, dialog_id, kind, payload, tg_message_id, status, created_at, updated_at)
-		SELECT user_id, dialog_id, 'message', payload, tg_message_id, status, created_at, updated_at
+		INSERT OR IGNORE INTO dialog_jobs (user_id, dialog_id, kind, payload, tg_message_id, status, created_at, updated_at)
+		SELECT user_id, dialog_id, kind, payload, tg_message_id, ` + claimedStatusSQL + `, created_at, updated_at
+		FROM dialog_events
+		ORDER BY id`); err != nil {
+		return fmt.Errorf("copy dialog_events: %w", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE dialog_events`); err != nil {
+		return fmt.Errorf("drop dialog_events: %w", err)
+	}
+	return tx.Commit()
+}
+
+// migratePendingUserInputsToDialogJobs moves rows from the old chat-only queue into
+// dialog_jobs as message events and drops the old table. Rows already in
+// dialog_jobs are skipped: after a rollback to a build that still uses the old table
+// and a redeploy, both tables can hold the same Telegram message.
+func (db *DB) migratePendingUserInputsToDialogJobs() error {
+	has, err := tableExists(db.DB, "pending_user_inputs")
+	if err != nil {
+		return err
+	}
+	if !has {
+		return nil
+	}
+	slog.Info("Migrating pending_user_inputs into dialog_jobs")
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO dialog_jobs (user_id, dialog_id, kind, payload, tg_message_id, status, created_at, updated_at)
+		SELECT user_id, dialog_id, 'message', payload, tg_message_id, ` + claimedStatusSQL + `, created_at, updated_at
 		FROM pending_user_inputs
 		ORDER BY id`); err != nil {
 		return fmt.Errorf("copy pending_user_inputs: %w", err)

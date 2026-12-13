@@ -32,9 +32,10 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 3. `internal/delivery/tgbot/handlers.go` - Telegram bot handlers and routing
 
 **Service Layer:**
-- `services/turn_dispatcher.go` - Per-dialog durable queue (`dialog_events`) and its short-lived worker; one unit of work at a time per topic
-- `services/text_service.go` - Runs chat turns, `/retry` and scheduled actions
-- `services/runner.go` - Agent loop: model call, tools, mid-turn steering, plugin hooks
+- `services/dialog_queue.go` - `DialogQueue`: per-dialog durable job queue (`dialog_jobs`) and its short-lived worker; one job at a time per topic
+- `services/turn_service.go` - `TurnService`: runs chat turns, `/retry` (answer regeneration) and scheduled turns
+- `services/agent.go` - `Agent`: model, system prompt, tools and step limit for one agent
+- `services/runner.go` - `Runner`: the agent loop (model call → tools → mid-turn steering, step by step) with plugin hooks
 - `services/retriever.go` - Builds the prompt from the trace, summary and retrieved memory
 - `services/llm_client_proxy.go` - Multi-provider LLM client abstraction
 - `services/voice_service.go` - Voice transcription via OpenAI Whisper
@@ -46,7 +47,7 @@ This is a Go-based Telegram bot that provides an interface to multiple LLM provi
 
 **Data Layer:**
 - `repositories/trace_repo.go` - Conversation trace (user, model and tool events)
-- `repositories/dialog_event_repo.go` - Per-dialog queue of messages, reminders and retries
+- `repositories/dialog_job_repo.go` - Per-dialog queue of messages, reminders and retries
 - `repositories/user_repo.go` - User state management
 - `models/` - Core data models
 

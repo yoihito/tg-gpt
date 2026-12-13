@@ -11,20 +11,20 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/repositories"
 )
 
-// DialogEventQueue queues work on a dialog — satisfied by *TurnDispatcher.
-type DialogEventQueue interface {
-	Enqueue(ctx context.Context, ev repositories.NewDialogEvent) error
+// DialogJobQueue queues work on a dialog — satisfied by *DialogQueue.
+type DialogJobQueue interface {
+	Enqueue(ctx context.Context, ev repositories.NewDialogJob) error
 }
 
-// ReminderScheduler is the producer half of reminders: a 30s tick that claims every due
+// ReminderPoller is the producer half of reminders: a 30s tick that claims every due
 // reminder and queues it on its dialog. The dialog's actor then fires it through
 // ReminderFirer, so reminder runs never interleave with chat turns in the same trace.
 // A claim older than 30 minutes is reclaimable (see GetDueReminders); if that
 // reminder's event is still queued behind a long turn, the reclaim queues a second
 // event for the same occurrence, which ReminderFirer skips as no longer due.
-type ReminderScheduler struct {
+type ReminderPoller struct {
 	reminderRepo *repositories.ReminderRepo
-	queue        DialogEventQueue
+	queue        DialogJobQueue
 
 	ticker    *time.Ticker
 	cancel    context.CancelFunc
@@ -33,11 +33,11 @@ type ReminderScheduler struct {
 	isRunning bool
 }
 
-func NewReminderScheduler(reminderRepo *repositories.ReminderRepo, queue DialogEventQueue) *ReminderScheduler {
-	return &ReminderScheduler{reminderRepo: reminderRepo, queue: queue}
+func NewReminderPoller(reminderRepo *repositories.ReminderRepo, queue DialogJobQueue) *ReminderPoller {
+	return &ReminderPoller{reminderRepo: reminderRepo, queue: queue}
 }
 
-func (s *ReminderScheduler) StartScheduler(ctx context.Context) error {
+func (s *ReminderPoller) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.isRunning {
@@ -47,12 +47,12 @@ func (s *ReminderScheduler) StartScheduler(ctx context.Context) error {
 	s.ticker = time.NewTicker(30 * time.Second)
 	s.isRunning = true
 	s.wg.Add(1)
-	go s.schedulerLoop(ctx)
+	go s.pollLoop(ctx)
 	slog.InfoContext(ctx, "Reminder scheduler started")
 	return nil
 }
 
-func (s *ReminderScheduler) StopScheduler(ctx context.Context) error {
+func (s *ReminderPoller) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isRunning {
@@ -67,7 +67,7 @@ func (s *ReminderScheduler) StopScheduler(ctx context.Context) error {
 	return nil
 }
 
-func (s *ReminderScheduler) schedulerLoop(ctx context.Context) {
+func (s *ReminderPoller) pollLoop(ctx context.Context) {
 	defer s.wg.Done()
 	slog.InfoContext(ctx, "Scheduler loop started")
 	for {
@@ -82,7 +82,7 @@ func (s *ReminderScheduler) schedulerLoop(ctx context.Context) {
 }
 
 // claimDueReminders claims every due reminder and queues it on its dialog.
-func (s *ReminderScheduler) claimDueReminders(ctx context.Context) {
+func (s *ReminderPoller) claimDueReminders(ctx context.Context) {
 	dueReminders, err := s.reminderRepo.GetDueReminders(time.Now())
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to fetch due reminders", "error", err)
@@ -100,7 +100,7 @@ func (s *ReminderScheduler) claimDueReminders(ctx context.Context) {
 	}
 }
 
-func (s *ReminderScheduler) claimAndEnqueue(ctx context.Context, reminder models.Reminder) {
+func (s *ReminderPoller) claimAndEnqueue(ctx context.Context, reminder models.Reminder) {
 	claimed, err := s.reminderRepo.ClaimReminder(reminder.ID, time.Now())
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to claim reminder", "error", err, "reminder_id", reminder.ID)
@@ -110,7 +110,7 @@ func (s *ReminderScheduler) claimAndEnqueue(ctx context.Context, reminder models
 		slog.InfoContext(ctx, "Reminder already claimed or closed", "reminder_id", reminder.ID)
 		return
 	}
-	if err := s.queue.Enqueue(ctx, reminderEvent(reminder)); err != nil {
+	if err := s.queue.Enqueue(ctx, reminderJob(reminder)); err != nil {
 		slog.ErrorContext(ctx, "Failed to queue reminder", "error", err, "reminder_id", reminder.ID)
 		releaseReminderClaim(ctx, s.reminderRepo, reminder.ID)
 	}

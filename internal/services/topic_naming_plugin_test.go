@@ -95,7 +95,7 @@ func appendUserMsg(t *testing.T, repo *repositories.TraceRepo, userID, dialogID 
 
 func TestTopicNamingPluginRenamesTopicOnFirstTurn(t *testing.T) {
 	trace := newTopicPluginTestTraceStore(t)
-	// Simulate TurnDispatcher having already attached this turn's single message.
+	// Simulate DialogQueue having already attached this turn's single message.
 	appendUserMsg(t, trace.trace, topicPluginTestUserID, topicPluginTestDialogID, "Help me plan a trip to Lisbon")
 
 	namer, bodies := newFakeTopicNamerCapturing(t, "Trip to Lisbon")
@@ -104,7 +104,7 @@ func TestTopicNamingPluginRenamesTopicOnFirstTurn(t *testing.T) {
 
 	rc := &RunContext{
 		User:    models.User{Id: topicPluginTestUserID, ChatId: topicPluginTestChatID},
-		TurnCtx: TurnContext{UserID: topicPluginTestUserID, DialogID: topicPluginTestDialogID},
+		TurnCtx: TurnRef{UserID: topicPluginTestUserID, DialogID: topicPluginTestDialogID},
 		Inputs: []UserInput{
 			{Message: llm.Message{Role: llm.RoleUser, Content: "Help me plan a trip to Lisbon"}},
 		},
@@ -150,7 +150,7 @@ func TestTopicNamingPluginSkipsWhenNotFirstTurn(t *testing.T) {
 
 	rc := &RunContext{
 		User:    models.User{Id: topicPluginTestUserID, ChatId: topicPluginTestChatID},
-		TurnCtx: TurnContext{UserID: topicPluginTestUserID, DialogID: topicPluginTestDialogID},
+		TurnCtx: TurnRef{UserID: topicPluginTestUserID, DialogID: topicPluginTestDialogID},
 		Inputs: []UserInput{
 			{Message: llm.Message{Role: llm.RoleUser, Content: "second message"}},
 		},
@@ -172,7 +172,7 @@ func TestTopicNamingPluginSkipsGeneralTopic(t *testing.T) {
 
 	rc := &RunContext{
 		User:    models.User{Id: topicPluginTestUserID, ChatId: topicPluginTestChatID},
-		TurnCtx: TurnContext{UserID: topicPluginTestUserID, DialogID: 0},
+		TurnCtx: TurnRef{UserID: topicPluginTestUserID, DialogID: 0},
 		Inputs: []UserInput{
 			{Message: llm.Message{Role: llm.RoleUser, Content: "hello"}},
 		},

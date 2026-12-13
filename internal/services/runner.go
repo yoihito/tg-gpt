@@ -12,13 +12,13 @@ import (
 	"vadimgribanov.com/tg-gpt/internal/models"
 )
 
-// maxToolIterations bounds how many stream+tool-call rounds a single turn can run before
+// maxSteps bounds how many stream+tool-call rounds a single turn can run before
 // it's forced to stop. Without a cap, a model stuck repeatedly sending bad tool calls
-// would loop until the context is cancelled. Definition.MaxIterations overrides this
+// would loop until the context is cancelled. Agent.MaxSteps overrides this
 // per-agent; 0 (the zero value) means "use this default".
-const maxToolIterations = 25
+const maxSteps = 25
 
-const capMessage = "I hit an internal limit handling this request (too many tool calls in a row). Please try again or rephrase your request."
+const stepLimitMessage = "I hit an internal limit handling this request (too many tool calls in a row). Please try again or rephrase your request."
 
 // taintedWriteRefusal is returned to the model instead of running a memory-writing tool
 // after untrusted content was read this turn.
@@ -26,10 +26,9 @@ const taintedWriteRefusal = "Refused: this turn read untrusted web content, so m
 
 const visionUnsupportedMessage = "The current model can't read images. Switch to a vision-capable model with /change_model, or resend without the image."
 
-// Runner executes a Definition. Plugins are fixed at construction time — every Definition
+// Runner executes an Agent. Plugins are fixed at construction time — every Agent
 // run through a given Runner gets the same cross-cutting behavior (memory, usage, etc.).
-// Runner holds no per-call mutable state, so Run is safe to call concurrently or
-// recursively (a sub-agent calling its own sub-agent).
+// Runner holds no per-call mutable state, so Run is safe to call concurrently.
 type Runner struct {
 	client  LLMClient
 	plugins []Plugin
@@ -55,9 +54,9 @@ const (
 	// the iteration-cap message) — kept distinct from RunEventStreamDelta so callers and
 	// plugins never mistake a Runner-authored notice for something the model said.
 	RunEventNotice
-	// RunEventIterationEnd signals one model-call round finished draining (whether or not
+	// RunEventStepEnd signals one model-call round finished draining (whether or not
 	// it produced tool calls); callers driving a live UI should flush buffered output now.
-	RunEventIterationEnd
+	RunEventStepEnd
 	// RunEventToolCallStarted signals a tool call is about to execute. StatusMessage is the
 	// tool definition's own status text (see llm.Tool.StatusMessage), if it set one.
 	RunEventToolCallStarted
@@ -90,41 +89,41 @@ type RunStream interface {
 
 func (r *Runner) Run(
 	ctx context.Context,
-	def Definition,
+	def Agent,
 	user models.User,
-	mctx TurnContext,
+	turn TurnRef,
 	inputs []UserInput,
 	opts RunOptions,
 ) (RunStream, error) {
 	if def.Tools == nil {
 		def.Tools = NewToolSet()
 	}
-	maxIter := def.MaxIterations
-	if maxIter <= 0 {
-		maxIter = maxToolIterations
+	stepLimit := def.MaxSteps
+	if stepLimit <= 0 {
+		stepLimit = maxSteps
 	}
-	return &runStreamImpl{
-		ctx:     ctx,
-		runner:  r,
-		def:     def,
-		opts:    opts,
-		maxIter: maxIter,
+	return &agentRun{
+		ctx:       ctx,
+		runner:    r,
+		def:       def,
+		opts:      opts,
+		stepLimit: stepLimit,
 		rc: &RunContext{
 			User:    user,
-			TurnCtx: mctx,
+			TurnCtx: turn,
 			Model:   def.Model,
 			Inputs:  inputs,
 		},
-		phase: phaseStartIteration,
+		phase: phaseStartStep,
 	}, nil
 }
 
 type runPhase int
 
 const (
-	phaseStartIteration runPhase = iota
+	phaseStartStep runPhase = iota
 	phaseStreamModel
-	phaseIterationEnd
+	phaseStepEnd
 	phaseToolCallStart
 	phaseToolCallFinish
 	phaseDrainInputs
@@ -132,13 +131,13 @@ const (
 	phaseDone
 )
 
-type runStreamImpl struct {
+type agentRun struct {
 	ctx       context.Context
 	runner    *Runner
-	def       Definition
+	def       Agent
 	opts      RunOptions
-	maxIter   int
-	iteration int
+	stepLimit int
+	step      int
 	rc        *RunContext
 
 	phase       runPhase
@@ -158,17 +157,17 @@ type runStreamImpl struct {
 	result RunResult
 }
 
-func (s *runStreamImpl) Next() bool {
+func (s *agentRun) Next() bool {
 	for {
 		switch s.phase {
 		case phaseDone:
 			return false
 
-		case phaseStartIteration:
-			s.iteration++
+		case phaseStartStep:
+			s.step++
 			caps := s.runner.client.Capabilities(s.rc.Model)
 
-			if s.iteration == 1 {
+			if s.step == 1 {
 				sysPrompt, err := s.def.BuildSystemPrompt(s.ctx)
 				if err != nil {
 					return s.fail(err)
@@ -184,11 +183,11 @@ func (s *runStreamImpl) Next() bool {
 
 			// Checked every iteration: a message drained mid-turn can bring an image.
 			if !caps.Vision && historyHasImage(s.rc.History) {
-				return s.abortIteration(visionUnsupportedMessage)
+				return s.abortStep(visionUnsupportedMessage)
 			}
 
-			if s.iteration > s.maxIter {
-				return s.abortIteration(capMessage)
+			if s.step > s.stepLimit {
+				return s.abortStep(stepLimitMessage)
 			}
 
 			if err := dispatch(s.runner.plugins, func(h BeforeModelCallHook) error {
@@ -238,21 +237,21 @@ func (s *runStreamImpl) Next() bool {
 				ToolCalls: s.accumulator.GetToolCalls(),
 			}
 			if items := s.accumulator.ProviderItems(); len(items) > 0 {
-				msg.ProviderState = &llm.ProviderState{Model: s.rc.Model, Items: items}
+				msg.ProviderItems = &llm.ProviderItems{Model: s.rc.Model, Items: items}
 			}
 			usage := llm.Usage{
 				InputTokens:       s.accumulator.InputTokens(),
 				CachedInputTokens: s.accumulator.CachedInputTokens(),
 				OutputTokens:      s.accumulator.OutputTokens(),
 			}
-			if err := s.finalizeIteration(msg, usage); err != nil {
+			if err := s.finalizeStep(msg, usage); err != nil {
 				return s.fail(err)
 			}
-			s.phase = phaseIterationEnd
+			s.phase = phaseStepEnd
 			continue
 
-		case phaseIterationEnd:
-			s.event = RunEvent{Kind: RunEventIterationEnd}
+		case phaseStepEnd:
+			s.event = RunEvent{Kind: RunEventStepEnd}
 			if len(s.pendingToolCalls) == 0 {
 				s.phase = phaseFinishTurn
 			} else {
@@ -303,7 +302,7 @@ func (s *runStreamImpl) Next() bool {
 			if err := s.drainInputs(); err != nil {
 				return s.fail(err)
 			}
-			s.phase = phaseStartIteration
+			s.phase = phaseStartStep
 			continue
 
 		case phaseFinishTurn:
@@ -322,31 +321,31 @@ func (s *runStreamImpl) Next() bool {
 	}
 }
 
-func (s *runStreamImpl) Event() RunEvent   { return s.event }
-func (s *runStreamImpl) Err() error        { return s.err }
-func (s *runStreamImpl) Result() RunResult { return s.result }
+func (s *agentRun) Event() RunEvent   { return s.event }
+func (s *agentRun) Err() error        { return s.err }
+func (s *agentRun) Result() RunResult { return s.result }
 
-func (s *runStreamImpl) fail(err error) bool {
+func (s *agentRun) fail(err error) bool {
 	s.err = err
 	s.phase = phaseDone
 	return false
 }
 
-// abortIteration ends the turn with a Runner-authored notice instead of calling the
+// abortStep ends the turn with a Runner-authored notice instead of calling the
 // model — used whenever a condition (iteration cap, an unsupported capability, ...)
 // means the turn must stop before ever reaching the provider.
-func (s *runStreamImpl) abortIteration(message string) bool {
-	if err := s.finalizeIteration(llm.Message{Role: llm.RoleAssistant, Content: message}, llm.Usage{}); err != nil {
+func (s *agentRun) abortStep(message string) bool {
+	if err := s.finalizeStep(llm.Message{Role: llm.RoleAssistant, Content: message}, llm.Usage{}); err != nil {
 		return s.fail(err)
 	}
 	s.event = RunEvent{Kind: RunEventNotice, StreamEvent: llm.StreamEvent{TextDelta: message}}
-	s.phase = phaseIterationEnd
+	s.phase = phaseStepEnd
 	return true
 }
 
-// finalizeIteration runs AfterModelCallHooks and appends the assistant's message to
+// finalizeStep runs AfterModelCallHooks and appends the assistant's message to
 // history. Used for both real model-call iterations and the synthetic cap-hit iteration.
-func (s *runStreamImpl) finalizeIteration(msg llm.Message, usage llm.Usage) error {
+func (s *agentRun) finalizeStep(msg llm.Message, usage llm.Usage) error {
 	s.totalInputTokens += usage.InputTokens
 	s.totalCachedInputTokens += usage.CachedInputTokens
 	s.totalOutputTokens += usage.OutputTokens
@@ -366,9 +365,9 @@ func (s *runStreamImpl) finalizeIteration(msg llm.Message, usage llm.Usage) erro
 // executeTool runs a tool call, applying the turn's taint rule: once a tool has read
 // untrusted content, tools that write memory are refused rather than run, so injected
 // text can't persist itself into later prompts or scheduled runs.
-func (s *runStreamImpl) executeTool(call llm.ToolCall) (string, error) {
+func (s *agentRun) executeTool(call llm.ToolCall) (string, error) {
 	def, _ := s.def.Tools.Lookup(call.Name)
-	if s.rc.Tainted && def.WritesMemory {
+	if s.rc.Tainted && def.PersistsState {
 		slog.WarnContext(s.ctx, "Refused memory write in a tainted turn", "tool", call.Name)
 		return taintedWriteRefusal, nil
 	}
@@ -381,7 +380,7 @@ func (s *runStreamImpl) executeTool(call llm.ToolCall) (string, error) {
 // drainInputs appends messages the user sent while the turn was running, between tool
 // results and the next model call. Messages that arrive during the final answer stay
 // queued and become the dialog's next turn.
-func (s *runStreamImpl) drainInputs() error {
+func (s *agentRun) drainInputs() error {
 	if s.opts.DrainInputs == nil {
 		return nil
 	}

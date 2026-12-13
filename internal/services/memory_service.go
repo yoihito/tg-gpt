@@ -26,9 +26,9 @@ func NewMemoryService(prefs *repositories.PreferenceRepo, consolidator *MemoryCo
 func (s *MemoryService) GetMemoryTools() []llm.Tool {
 	return []llm.Tool{
 		{
-			Name:         "save_memory",
-			WritesMemory: true,
-			Description:  "Save a stable user preference (e.g. timezone, language, format, communication style). For durable facts about the user, use save_fact instead.",
+			Name:          "save_memory",
+			PersistsState: true,
+			Description:   "Save a stable user preference (e.g. timezone, language, format, communication style). For durable facts about the user, use save_fact instead.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -64,9 +64,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "delete_memory",
-			WritesMemory: true,
-			Description:  "Delete a preference by key.",
+			Name:          "delete_memory",
+			PersistsState: true,
+			Description:   "Delete a preference by key.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -76,9 +76,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "save_fact",
-			WritesMemory: true,
-			Description:  "Save a durable fact about the user, their life, work, or relationships. Use this for things you want to remember across sessions. For preferences (format, language, etc.) use save_memory instead.",
+			Name:          "save_fact",
+			PersistsState: true,
+			Description:   "Save a durable fact about the user, their life, work, or relationships. Use this for things you want to remember across sessions. For preferences (format, language, etc.) use save_memory instead.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -95,9 +95,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "forget_about",
-			WritesMemory: true,
-			Description:  "Mark all facts about a given subject as revoked (e.g. the user wants you to forget their job).",
+			Name:          "forget_about",
+			PersistsState: true,
+			Description:   "Mark all facts about a given subject as revoked (e.g. the user wants you to forget their job).",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -115,9 +115,9 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 			},
 		},
 		{
-			Name:         "forget_episode",
-			WritesMemory: true,
-			Description:  "Delete a stored episode by its ID. Use after list_episodes to find the right ID.",
+			Name:          "forget_episode",
+			PersistsState: true,
+			Description:   "Delete a stored episode by its ID. Use after list_episodes to find the right ID.",
 			Parameters: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -132,12 +132,12 @@ func (s *MemoryService) GetMemoryTools() []llm.Tool {
 	}
 }
 
-func (s *MemoryService) HandleToolCall(ctx context.Context, mctx TurnContext, toolCall llm.ToolCall) (string, error) {
+func (s *MemoryService) HandleToolCall(ctx context.Context, turn TurnRef, toolCall llm.ToolCall) (string, error) {
 	switch toolCall.Name {
 	case "list_memories":
-		return s.handleListMemories(mctx.UserID)
+		return s.handleListMemories(turn.UserID)
 	case "list_episodes":
-		return s.handleListEpisodes(mctx.UserID)
+		return s.handleListEpisodes(turn.UserID)
 	}
 
 	if err := ValidateToolArguments(toolCall.Name, toolCall.Arguments); err != nil {
@@ -146,23 +146,23 @@ func (s *MemoryService) HandleToolCall(ctx context.Context, mctx TurnContext, to
 
 	switch toolCall.Name {
 	case "save_memory":
-		return s.handleSaveMemory(mctx, toolCall.Arguments)
+		return s.handleSaveMemory(turn, toolCall.Arguments)
 	case "get_memory":
-		return s.handleGetMemory(mctx.UserID, toolCall.Arguments)
+		return s.handleGetMemory(turn.UserID, toolCall.Arguments)
 	case "delete_memory":
-		return s.handleDeleteMemory(mctx.UserID, toolCall.Arguments)
+		return s.handleDeleteMemory(turn.UserID, toolCall.Arguments)
 	case "save_fact":
-		return s.handleSaveFact(ctx, mctx, toolCall.Arguments)
+		return s.handleSaveFact(ctx, turn, toolCall.Arguments)
 	case "forget_about":
-		return s.handleForgetAbout(mctx.UserID, toolCall.Arguments)
+		return s.handleForgetAbout(turn.UserID, toolCall.Arguments)
 	case "forget_episode":
-		return s.handleForgetEpisode(mctx.UserID, toolCall.Arguments)
+		return s.handleForgetEpisode(turn.UserID, toolCall.Arguments)
 	default:
 		return "", fmt.Errorf("unknown tool call: %s", toolCall.Name)
 	}
 }
 
-func (s *MemoryService) handleSaveMemory(mctx TurnContext, arguments string) (string, error) {
+func (s *MemoryService) handleSaveMemory(turn TurnRef, arguments string) (string, error) {
 	var args struct {
 		Key     string `json:"key"`
 		Content string `json:"content"`
@@ -174,16 +174,16 @@ func (s *MemoryService) handleSaveMemory(mctx TurnContext, arguments string) (st
 		slog.Warn("Rejected invalid preference write", "key", args.Key, "value", args.Content, "error", err)
 		return hint, nil
 	}
-	traceID := mctx.UserTraceID
+	traceID := turn.FirstUserMsgID
 	err := s.prefs.Upsert(repositories.UpsertPreferenceInput{
-		UserID:        mctx.UserID,
+		UserID:        turn.UserID,
 		Key:           args.Key,
 		Value:         args.Content,
 		Source:        models.PreferenceSourceExplicit,
 		SourceTraceID: &traceID,
 	})
 	if err != nil {
-		slog.Error("Failed to save preference", "error", err, "user_id", mctx.UserID)
+		slog.Error("Failed to save preference", "error", err, "user_id", turn.UserID)
 		return "Failed to save preference", err
 	}
 	return fmt.Sprintf("Preference saved: %s = %s", args.Key, args.Content), nil
@@ -255,7 +255,7 @@ func (s *MemoryService) handleDeleteMemory(userID int64, arguments string) (stri
 	return fmt.Sprintf("Preference deleted: %s", args.Key), nil
 }
 
-func (s *MemoryService) handleSaveFact(ctx context.Context, mctx TurnContext, arguments string) (string, error) {
+func (s *MemoryService) handleSaveFact(ctx context.Context, turn TurnRef, arguments string) (string, error) {
 	var args struct {
 		Subject string `json:"subject"`
 		Content string `json:"content"`
@@ -266,14 +266,14 @@ func (s *MemoryService) handleSaveFact(ctx context.Context, mctx TurnContext, ar
 	if args.Subject == "" || args.Content == "" {
 		return "subject and content are required", nil
 	}
-	err := s.consolidator.PromoteExplicit(ctx, mctx, Candidate{
+	err := s.consolidator.PromoteExplicit(ctx, turn, Candidate{
 		Type:       CandidateFact,
 		Subject:    args.Subject,
 		Content:    args.Content,
 		Confidence: 1.0,
 	})
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to save fact", "error", err, "user_id", mctx.UserID)
+		slog.ErrorContext(ctx, "Failed to save fact", "error", err, "user_id", turn.UserID)
 		return "Failed to save fact", err
 	}
 	return fmt.Sprintf("Fact saved about %s: %s", args.Subject, args.Content), nil

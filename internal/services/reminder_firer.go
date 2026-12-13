@@ -15,45 +15,45 @@ import (
 
 const scheduledDeliveryTimeout = 30 * time.Second
 
-type ScheduledActionRunner interface {
-	// RunScheduledAction runs the scheduled prompt and reports whether the agent decided
+type ScheduledTurnRunner interface {
+	// RunScheduledTurn runs the scheduled prompt and reports whether the agent decided
 	// there was anything worth telling the user (via its notify_user tool) — Notified is
 	// false, with an empty Message, whenever the agent checked but found nothing new. On
 	// error, the run must leave no trace of itself behind.
-	RunScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledActionResult, error)
+	RunScheduledTurn(ctx context.Context, user models.User, reminder models.Reminder) (ScheduledTurnResult, error)
 }
 
-type ScheduledActionResult struct {
+type ScheduledTurnResult struct {
 	Notified bool
 	Message  string
-	// Turn identifies what the run wrote to the dialog's trace. The firer discards it
+	// TraceTurn identifies what the run wrote to the dialog's trace. The firer discards it
 	// when Message could not be delivered: otherwise the retry would see its own earlier
 	// notify_user call in history, conclude the news was already reported, and stay
 	// silent — losing the message for good.
-	Turn TurnContext
+	TraceTurn TurnRef
 }
 
-// reminderEventPayload identifies one occurrence of a reminder: RemindAt pins the
+// reminderJobPayload identifies one occurrence of a reminder: RemindAt pins the
 // occurrence, so a stale event for an occurrence already handled is skipped.
-type reminderEventPayload struct {
+type reminderJobPayload struct {
 	ReminderID int64 `json:"reminder_id"`
 	RemindAt   int64 `json:"remind_at"`
 }
 
-// reminderEvent is the dialog event for a claimed reminder occurrence. Queuing the same
+// reminderJob is the dialog job for a claimed reminder occurrence. Queuing the same
 // occurrence twice (a stale claim reclaimed while its event still waits) is harmless:
-// HandleReminderEvent skips an occurrence that is no longer claimed and due.
-func reminderEvent(reminder models.Reminder) repositories.NewDialogEvent {
-	return repositories.NewDialogEvent{
+// HandleReminderJob skips an occurrence that is no longer claimed and due.
+func reminderJob(reminder models.Reminder) repositories.NewDialogJob {
+	return repositories.NewDialogJob{
 		UserID:   reminder.UserID,
 		DialogID: reminder.DialogID,
-		Kind:     repositories.DialogEventKindReminder,
-		Payload:  reminderEventPayload{ReminderID: reminder.ID, RemindAt: reminder.RemindAt.Unix()},
+		Kind:     repositories.JobKindReminder,
+		Payload:  reminderJobPayload{ReminderID: reminder.ID, RemindAt: reminder.RemindAt.Unix()},
 	}
 }
 
 // ReminderFirer is the handler half of reminders: the dialog's actor calls
-// HandleReminderEvent for each queued occurrence, and the firer sends the reminder or
+// HandleReminderJob for each queued occurrence, and the firer sends the reminder or
 // runs its scheduled action, then reschedules recurring ones. It owns no tool-call
 // parsing or validation — see ReminderTools for how reminders get created.
 type ReminderFirer struct {
@@ -62,7 +62,7 @@ type ReminderFirer struct {
 	prefRepo        *repositories.PreferenceRepo
 	trace           *TraceStore
 	bot             *tele.Bot
-	actionRunner    ScheduledActionRunner
+	actionRunner    ScheduledTurnRunner
 	deliveryTimeout time.Duration
 }
 
@@ -72,7 +72,7 @@ func NewReminderFirer(
 	prefRepo *repositories.PreferenceRepo,
 	trace *TraceStore,
 	bot *tele.Bot,
-	actionRunner ScheduledActionRunner,
+	actionRunner ScheduledTurnRunner,
 ) *ReminderFirer {
 	return &ReminderFirer{
 		reminderRepo:    reminderRepo,
@@ -85,11 +85,11 @@ func NewReminderFirer(
 	}
 }
 
-// HandleReminderEvent fires one queued reminder occurrence. The event is skipped if the
+// HandleReminderJob fires one queued reminder occurrence. The event is skipped if the
 // reminder changed since it was queued: cancelled, already fired, claim released, or
 // rescheduled to another occurrence.
-func (f *ReminderFirer) HandleReminderEvent(ctx context.Context, user models.User, payload json.RawMessage) error {
-	var ev reminderEventPayload
+func (f *ReminderFirer) HandleReminderJob(ctx context.Context, user models.User, payload json.RawMessage) error {
+	var ev reminderJobPayload
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return fmt.Errorf("parse reminder event: %w", err)
 	}
@@ -149,7 +149,7 @@ func (f *ReminderFirer) fire(ctx context.Context, user models.User, reminder mod
 }
 
 func (f *ReminderFirer) fireScheduledAction(ctx context.Context, user models.User, reminder models.Reminder) {
-	result, err := f.actionRunner.RunScheduledAction(ctx, user, reminder)
+	result, err := f.actionRunner.RunScheduledTurn(ctx, user, reminder)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to run scheduled action", "error", err, "reminder_id", reminder.ID)
 		releaseReminderClaim(ctx, f.reminderRepo, reminder.ID)
@@ -164,7 +164,7 @@ func (f *ReminderFirer) fireScheduledAction(ctx context.Context, user models.Use
 		cancel()
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to send scheduled action result", "error", err, "reminder_id", reminder.ID)
-			if derr := f.trace.DiscardTurn(result.Turn); derr != nil {
+			if derr := f.trace.DiscardTurn(result.TraceTurn); derr != nil {
 				slog.ErrorContext(ctx, "Failed to discard undelivered scheduled run from trace", "error", derr, "reminder_id", reminder.ID)
 			}
 			releaseReminderClaim(ctx, f.reminderRepo, reminder.ID)

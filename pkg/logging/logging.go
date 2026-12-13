@@ -16,7 +16,7 @@ const (
 	userIDKey    contextKey = "user_id"
 	tgUserIDKey  contextKey = "tg_user_id"
 	dialogIDKey  contextKey = "dialog_id"
-	eventIDKey   contextKey = "event_id"
+	jobIDKey     contextKey = "job_id"
 )
 
 // WithRequest tags ctx with a Telegram update's request ID and sender.
@@ -30,13 +30,13 @@ func WithUser(ctx context.Context, userID int64) context.Context {
 	return context.WithValue(ctx, userIDKey, userID)
 }
 
-// WithDialogUnit tags ctx with the user and dialog a unit of work runs for, and the
-// queued event it handles (0 for a chat turn, which can cover several messages).
-func WithDialogUnit(ctx context.Context, userID, dialogID, eventID int64) context.Context {
+// WithDialogJob tags ctx with the user and dialog a queued job runs for, and the job's
+// id (0 for a chat turn, which can cover several queued messages).
+func WithDialogJob(ctx context.Context, userID, dialogID, jobID int64) context.Context {
 	ctx = context.WithValue(ctx, userIDKey, userID)
 	ctx = context.WithValue(ctx, dialogIDKey, dialogID)
-	if eventID != 0 {
-		ctx = context.WithValue(ctx, eventIDKey, eventID)
+	if jobID != 0 {
+		ctx = context.WithValue(ctx, jobIDKey, jobID)
 	}
 	return ctx
 }
@@ -49,7 +49,7 @@ func (h *ContextHandler) Handle(ctx context.Context, r slog.Record) error {
 	if requestID, ok := ctx.Value(requestIDKey).(string); ok {
 		r.AddAttrs(slog.String("request_id", requestID))
 	}
-	for _, key := range []contextKey{userIDKey, tgUserIDKey, dialogIDKey, eventIDKey} {
+	for _, key := range []contextKey{userIDKey, tgUserIDKey, dialogIDKey, jobIDKey} {
 		if v, ok := ctx.Value(key).(int64); ok {
 			r.AddAttrs(slog.String(string(key), fmt.Sprintf("%d", v)))
 		}
